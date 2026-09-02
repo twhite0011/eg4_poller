@@ -296,6 +296,16 @@ holding:
   # anyway since a wrong read-only value costs nothing and the LCD
   # comparison will immediately show whether these addresses are real.
   #
+  # 108/109 CONFLICT: a third source (LXP_REGISTERS.txt, a community LuxPower
+  # "LXP" protocol register dump -- the 6000XP speaks this exact protocol, so
+  # unlike the CSV this is a same-protocol source, not a different-model
+  # guess, and it matches 15 of our own already-confirmed registers below
+  # with zero contradictions) instead calls 108/109
+  # LEAD_ACID_TEMPR_LOWER/UPPER_LIMIT_CHG -- temperature limits, not a
+  # voltage threshold or equalization voltage. Given that source's track
+  # record here, trust its reading over the CSV's for these two addresses;
+  # left at the CSV's old scale/unit since neither guess is confirmed yet.
+  #
   # cand_battery_type (addr 104) was here and has been REMOVED: a real
   # differential scan (Li-ion -> Lead-Acid -> Li-ion) proved address 104
   # never changes at all (stayed 0 throughout). The real battery-type bit
@@ -304,6 +314,31 @@ holding:
   - {addr: 109, key: cand_equalization_voltage,    type: u16, scale: 0.1, unit: V,   verified: false}
   - {addr: 114, key: cand_max_pv_charge_current,   type: u16, scale: 1,   unit: A,   verified: false}
   - {addr: 119, key: cand_ac_grid_charge_enabled,  type: u16, scale: 1,   unit: raw, verified: false}
+
+  # --- New candidates from LXP_REGISTERS.txt (LuxPower LXP protocol dump) -
+  # AC charge enable/disable, register 21 bit 7 (0x0080, low byte). This is
+  # the SECOND independent source pointing at this exact bit for exactly the
+  # toggle described on the LCD's AC Charge screen (enable/disable, separate
+  # from the time/voltage/soc basis field at register 120) -- the other
+  # being the pylxpweb-style registers.py comparison (FUNC_EN_BIT_AC_CHARGE_EN).
+  # Untested: this project has never touched register 21. Good next
+  # differential-scan candidate.
+  - {addr: 21,  key: cand_ac_charge_enable_raw,     type: u16, scale: 1,   unit: raw, shift: 7, bitmask: 0x01, verified: false}
+  # Start-discharge-on-import-power threshold. Also flagged independently by
+  # the registers.py comparison (HOLD_P_TO_USER_START_DISCHG) -- two sources
+  # now agree on both address and rough meaning.
+  - {addr: 116, key: cand_start_discharge_power_w,  type: u16, scale: 1,   unit: W,   verified: false}
+  # Equalization voltage/period/time -- a coherent three-register group
+  # (voltage, then period, then time right next to it), which reads as more
+  # credible than the isolated cand_equalization_voltage guess at 109 above.
+  - {addr: 149, key: cand_equalization_voltage_2,   type: u16, scale: 0.1, unit: V,   verified: false}
+  - {addr: 150, key: cand_equalization_period,      type: u16, scale: 1,   unit: raw, verified: false}
+  - {addr: 151, key: cand_equalization_time,        type: u16, scale: 1,   unit: raw, verified: false}
+  # AC charge start/end BATTERY VOLTAGE thresholds -- the voltage-basis
+  # counterpart to the already-confirmed SOC thresholds at 160/161 (Setting
+  # 14). Also independently flagged by the registers.py comparison.
+  - {addr: 158, key: cand_ac_charge_start_voltage,  type: u16, scale: 0.1, unit: V,   verified: false}
+  - {addr: 159, key: cand_ac_charge_end_voltage,    type: u16, scale: 0.1, unit: V,   verified: false}
 
 # Working-mode decode for register 0. The six original entries are our own
 # field-confirmed labels -- kept as-is rather than renamed to match the
