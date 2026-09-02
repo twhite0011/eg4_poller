@@ -325,6 +325,28 @@ holding:
   # read-modify-write concern as registers 120/179 above.
   - {addr: 110, key: buzzer_enabled_raw, type: u16, scale: 1, shift: 7, bitmask: 0x01, unit: raw}
 
+  # --- Power Save Function / Eco Mode (LCD setting 20) ---------------------
+  # Same register (110) as the buzzer above -- two MORE bits in it, both
+  # CONFIRMED both directions by a careful two-stage differential scan that
+  # isolated each toggle independently (both off -> Setting 20 only on ->
+  # both on -> both off, verifying each transition changed exactly one bit):
+  #   bit 14 (0x4000) = Setting 20 itself (Power Save Function on/off).
+  #   bit 15 (0x8000) = the nested "Eco Mode" toggle underneath it -- the
+  #     LCD lets you enable/disable Eco Mode independently of Setting 20,
+  #     which reads as a firmware quirk (a nested option outliving its
+  #     parent's disabled state) rather than a menu structure that make
+  #     sense, but that's what the hardware does.
+  # The registers.py source names these FUNC_GREEN_EN (bit 14, "green mode")
+  # and FUNC_BATTERY_ECO_EN (bit 15, "battery eco mode") -- hardware-verified
+  # by that project on OTHER EG4 models under those names. This unit's LCD
+  # instead labels the pair "Power Save Function" / "Eco Mode", most likely
+  # the same underlying feature under this model's own marketing terms
+  # (see the buzzer/FUNC_BUZZER_EN precedent above for the same kind of
+  # naming drift across sources). Read-only for the same reason as the
+  # buzzer bit: other bits in this register are still unmapped on this unit.
+  - {addr: 110, key: power_save_enabled_raw, type: u16, scale: 1, shift: 14, bitmask: 0x01, unit: raw}
+  - {addr: 110, key: eco_mode_enabled_raw,   type: u16, scale: 1, shift: 15, bitmask: 0x01, unit: raw}
+
   # --- AC voltage range (LCD setting 13) -----------------------------------
   # APL (Appliance, 90-280 V) vs UPS (170-280 V) input-voltage acceptance
   # range. Register 146 -- NOT packed, a plain scalar register on its own
@@ -449,3 +471,11 @@ buzzer_enabled_map:
 ac_voltage_range_map:
   0: apl
   1: ups
+# power_save_enabled_raw / eco_mode_enabled_raw (register 110 bits 14/15):
+# 0=off, 1=on -- both confirmed independently by differential scan.
+power_save_enabled_map:
+  0: false
+  1: true
+eco_mode_enabled_map:
+  0: false
+  1: true

@@ -227,6 +227,8 @@ class InverterDevice:
         self.ac_couple_enabled_map = {int(k): v for k, v in regmap.get("ac_couple_enabled_map", {}).items()}
         self.buzzer_enabled_map = {int(k): v for k, v in regmap.get("buzzer_enabled_map", {}).items()}
         self.ac_voltage_range_map = {int(k): v for k, v in regmap.get("ac_voltage_range_map", {}).items()}
+        self.power_save_enabled_map = {int(k): v for k, v in regmap.get("power_save_enabled_map", {}).items()}
+        self.eco_mode_enabled_map = {int(k): v for k, v in regmap.get("eco_mode_enabled_map", {}).items()}
 
         # Catch an address defined twice in the same space. Sharing an
         # address is legitimate ONLY for packed sub-fields, which are
@@ -372,6 +374,10 @@ class InverterDevice:
         values["buzzer_enabled"] = self.buzzer_enabled_map.get(buz_raw) if buz_raw is not None else None
         avr_raw = values.get("ac_voltage_range_raw")
         values["ac_voltage_range"] = self.ac_voltage_range_map.get(avr_raw) if avr_raw is not None else None
+        ps_raw = values.get("power_save_enabled_raw")
+        values["power_save_enabled"] = self.power_save_enabled_map.get(ps_raw) if ps_raw is not None else None
+        eco_raw = values.get("eco_mode_enabled_raw")
+        values["eco_mode_enabled"] = self.eco_mode_enabled_map.get(eco_raw) if eco_raw is not None else None
 
         # Inverter clock (LCD setting 1), assembled from three packed holding
         # registers. Decoding is protocol parsing, not arithmetic, so it
