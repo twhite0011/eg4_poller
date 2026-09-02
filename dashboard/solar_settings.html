@@ -248,7 +248,7 @@ const GROUPS = [
     ]},
 
   { num: 14, title: "AC charge", sub: "Grid charging: SOC thresholds and up to three time windows",
-    rows: [
+    roFirst: true, rows: [
       ["set_ac_charge_start_soc","Start SOC","%",1,90,1,"Manual range 1–90%."],
       ["set_ac_charge_stop_soc","End SOC","%",20,100,1,
        "Manual range 20–100%. 100 lets the pack reach full, which is what resyncs the counters."],
@@ -315,7 +315,7 @@ const READONLY = [
     "UNVERIFIED (register 119). LOWER confidence -- same caveat. A separate source (LXP_REGISTERS.txt) instead describes register 119 as a grid CT calibration offset for zero import/export, not a charge-enable flag -- the two guesses conflict, neither is confirmed."],
 
   ["cand", "cand_ac_charge_enable_raw", "AC charge enable/disable (0/1)", "",
-    "UNVERIFIED (register 21 bit 7). HIGHER confidence -- two independent sources (registers.py's FUNC_EN_BIT_AC_CHARGE_EN and LXP_REGISTERS.txt's bit 7) agree on this exact bit for what's likely the plain on/off toggle on the LCD's AC Charge screen (distinct from the time/voltage/soc basis field in register 120, and distinct from the time-window schedule). Best next differential-scan candidate: flip AC Charge enable on the LCD and see if this tracks."],
+    "UNVERIFIED (register 21 bit 7). LOWER priority now -- the full ac_charge_mode scan (see 'AC charge based on' above) found the actual enable/disable mechanism already lives inside register 120 itself (code 0 = disabled), so this bit may be redundant or unrelated. Still backed by two independent sources, just no longer the urgent lead it was."],
   ["cand", "cand_start_discharge_power_w", "Start-discharge import power", "W",
     "UNVERIFIED (register 116). MEDIUM confidence -- two independent sources (registers.py's HOLD_P_TO_USER_START_DISCHG and LXP_REGISTERS.txt's P_TO_USER_START_DISCHG) agree on address and rough meaning: the import-power threshold that triggers battery discharge."],
   ["cand", "cand_equalization_voltage_2", "Equalization voltage (register 149)", "V",
@@ -324,10 +324,11 @@ const READONLY = [
     "UNVERIFIED (register 150). See register 149 above -- same trio, same caveat."],
   ["cand", "cand_equalization_time", "Equalization time", "",
     "UNVERIFIED (register 151). See register 149 above -- same trio, same caveat."],
-  ["cand", "cand_ac_charge_start_voltage", "AC charge start voltage", "V",
-    "UNVERIFIED (register 158). MEDIUM confidence -- the voltage-basis counterpart to the already-confirmed SOC thresholds at registers 160/161 (Setting 14). Flagged by both the registers.py comparison and LXP_REGISTERS.txt."],
-  ["cand", "cand_ac_charge_end_voltage", "AC charge end voltage", "V",
-    "UNVERIFIED (register 159). Same as register 158 above."],
+
+  [14, "ac_charge_start_voltage", "Start voltage", "V",
+    "Register 158. CONFIRMED -- live raw value (464) matches the LCD's displayed start voltage (46.4 V) exactly. Used when 'AC charge based on' above = voltage or voltage_time. Read-only: confirmed by live-value match, not yet by a write-and-read-back round trip."],
+  [14, "ac_charge_end_voltage", "End voltage", "V",
+    "Register 159. CONFIRMED -- live raw value (480) matches the LCD's displayed stop voltage (48.0 V) exactly. Same basis and same read-only reasoning as the start voltage above."],
 ];
 
 /* key -> unit ("A", "V", "%", or "" for time settings, which carry no unit
@@ -494,10 +495,11 @@ function build(){
         <button id="disc_${g.num}" disabled>Discard</button>
         <button id="save_${g.num}" disabled>Save</button>
       </div>` : "";
+    const body = g.roFirst ? `${ro}${renderRows(g)}` : `${renderRows(g)}${ro}`;
     return `<div class="card" id="card_${g.num}">
       <h2><span class="num">${g.num}</span> ${g.title}</h2>
       <div class="sub">${g.sub}</div>
-      ${clock}${renderRows(g)}${ro}${foot}
+      ${clock}${body}${foot}
     </div>`;
   }).join("");
 

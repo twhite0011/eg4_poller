@@ -194,6 +194,18 @@ holding:
   - {addr: 105, key: set_grid_switch_cutoff_soc,     type: u16, scale: 1,   unit: pct, min: 5, max: 95, writable: true, setting: 12}
   - {addr: 160, key: set_ac_charge_start_soc,  type: u16, scale: 1, unit: pct, min: 5,  max: 95, writable: true, setting: 14}
   - {addr: 161, key: set_ac_charge_stop_soc,   type: u16, scale: 1, unit: pct, min: 20, max: 100, writable: true, setting: 14}
+
+  # AC charge start/end BATTERY VOLTAGE thresholds -- the voltage-basis
+  # counterpart to the SOC thresholds above, used when ac_charge_mode (register
+  # 120) = "voltage" or "voltage_time". CONFIRMED: live raw values (464, 480)
+  # match the LCD's displayed start/stop voltages (46.4 V, 48.0 V) exactly, to
+  # the same x0.1 scale used everywhere else in this file. Independently
+  # flagged by both the registers.py comparison and LXP_REGISTERS.txt before
+  # this match. Read-only rather than writable: confirmed by live-value match,
+  # not yet by a write-and-read-back round trip like the other writable
+  # registers in this file.
+  - {addr: 158, key: ac_charge_start_voltage,  type: u16, scale: 0.1, unit: V, setting: 14}
+  - {addr: 159, key: ac_charge_end_voltage,    type: u16, scale: 0.1, unit: V, setting: 14}
   # 125 A is the inverter's ceiling. The BMS also caps this over CAN, so a
   # high value here is requested, not guaranteed.
   - {addr: 168, key: set_ac_charge_current,    type: u16, scale: 1, unit: A,   min: 0,  max: 125, writable: true, setting: 6}
@@ -331,13 +343,14 @@ holding:
   - {addr: 119, key: cand_ac_grid_charge_enabled,  type: u16, scale: 1,   unit: raw, verified: false}
 
   # --- New candidates from LXP_REGISTERS.txt (LuxPower LXP protocol dump) -
-  # AC charge enable/disable, register 21 bit 7 (0x0080, low byte). This is
-  # the SECOND independent source pointing at this exact bit for exactly the
-  # toggle described on the LCD's AC Charge screen (enable/disable, separate
-  # from the time/voltage/soc basis field at register 120) -- the other
-  # being the pylxpweb-style registers.py comparison (FUNC_EN_BIT_AC_CHARGE_EN).
-  # Untested: this project has never touched register 21. Good next
-  # differential-scan candidate.
+  # AC charge enable/disable, register 21 bit 7 (0x0080, low byte). LOWER
+  # PRIORITY now than when this was added: the full ac_charge_mode scan below
+  # found the actual enable/disable mechanism already lives inside register
+  # 120 itself (code 0 = "dis" = disabled, any other code = enabled with a
+  # specific basis) -- so this register-21 bit may be redundant, unrelated,
+  # or simply not what the LCD's enable toggle uses on this unit. Still
+  # untested and still backed by two independent sources, just no longer the
+  # urgent lead it was.
   - {addr: 21,  key: cand_ac_charge_enable_raw,     type: u16, scale: 1,   unit: raw, shift: 7, bitmask: 0x01, verified: false}
   # Start-discharge-on-import-power threshold. Also flagged independently by
   # the registers.py comparison (HOLD_P_TO_USER_START_DISCHG) -- two sources
@@ -349,11 +362,6 @@ holding:
   - {addr: 149, key: cand_equalization_voltage_2,   type: u16, scale: 0.1, unit: V,   verified: false}
   - {addr: 150, key: cand_equalization_period,      type: u16, scale: 1,   unit: raw, verified: false}
   - {addr: 151, key: cand_equalization_time,        type: u16, scale: 1,   unit: raw, verified: false}
-  # AC charge start/end BATTERY VOLTAGE thresholds -- the voltage-basis
-  # counterpart to the already-confirmed SOC thresholds at 160/161 (Setting
-  # 14). Also independently flagged by the registers.py comparison.
-  - {addr: 158, key: cand_ac_charge_start_voltage,  type: u16, scale: 0.1, unit: V,   verified: false}
-  - {addr: 159, key: cand_ac_charge_end_voltage,    type: u16, scale: 0.1, unit: V,   verified: false}
 
 # Working-mode decode for register 0. The six original entries are our own
 # field-confirmed labels -- kept as-is rather than renamed to match the
