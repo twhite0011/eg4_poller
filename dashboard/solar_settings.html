@@ -293,7 +293,7 @@ const GROUPS = [
    Tuple: [group num, key, name, unit, note]. */
 const READONLY = [
   [14, "ac_charge_mode", "AC charge based on", "",
-    "Register 120 bits 0x0E. CONFIRMED against the LCD -- both the bit position and the label text. Decode sourced from an independent ESPHome project targeting this same inverter."],
+    "Register 120 bits 0x0E. CONFIRMED against the LCD -- both the bit position and the label text. Decode sourced from an independent ESPHome project targeting this same inverter. A second, differently-numbered source (a pylxpweb-style registers.py) proposed a conflicting 3-value scheme for this same field; that's now resolved in favor of the current mapping -- the live raw value (1) decodes here as 'time', and the LCD's AC Charge screen independently reports 'time based' for the same live moment. The LCD's AC Charge screen itself only exposes enable/disable + time slots, no visible Time/Voltage/SOC selector, so this field's basis may not be user-editable via the LCD panel at all on this unit -- the value may simply always read 'time' in practice."],
   [10, "discharge_control", "Discharge control", "",
     "Register 120 bits 0x30. CONFIRMED against the LCD -- both the bit position (this project's own differential scan: Voltage->SOC toggle read back as raw 2->18) and the label text. This is what Setting 10 actually is. Not writable here: it shares register 120 with AC charge mode and battery type elsewhere on this page, and writing one without a read-modify-write over the whole word would clobber the others."],
   [3, "battery_type", "Battery type", "",
