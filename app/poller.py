@@ -145,6 +145,15 @@ def decode(reg: Reg, words: list[int]) -> Any:
     return round(val, 4) if isinstance(val, float) else val
 
 
+def _bit_names(raw: int, names: dict[int, str]) -> str:
+    """Comma-joined names of set bits in `raw`, `names` keyed by bit index
+    (0-31), not hex mask -- same shape/output as app/eg4ll.py's own
+    _bit_names, just indexed differently since that one's tables are 16-bit
+    hex masks and these (fault_code/warning_code) are 32-bit bit indices
+    taken straight from the manual's ENNN/WNNN numbering."""
+    return ",".join(name for bit, name in names.items() if raw & (1 << bit))
+
+
 def encode(reg: Reg, value) -> int:
     """Scaled value -> raw register word. Inverse of decode().
 
@@ -227,6 +236,17 @@ class InverterDevice:
         self.ac_couple_enabled_map = {int(k): v for k, v in regmap.get("ac_couple_enabled_map", {}).items()}
         self.buzzer_enabled_map = {int(k): v for k, v in regmap.get("buzzer_enabled_map", {}).items()}
         self.ac_voltage_range_map = {int(k): v for k, v in regmap.get("ac_voltage_range_map", {}).items()}
+        # Bit-position maps for the 32-bit fault_code/warning_code registers
+        # (60/62) -- unlike the maps above these are bitmasks, not single
+        # enum values, so decoding produces a list of active names rather
+        # than one. Keys are bit indices (0-31), not hex masks -- see
+        # _bit_names below. Sourced from the EG4 6000XP manual's own error/
+        # warning tables, not hardware-toggle-tested (there's no safe way to
+        # force a real inverter fault on demand) -- treat any single entry
+        # as best-effort until it's been seen live and cross-checked against
+        # the LCD's own alarm record.
+        self.fault_code_map = {int(k): v for k, v in regmap.get("fault_code_map", {}).items()}
+        self.warning_code_map = {int(k): v for k, v in regmap.get("warning_code_map", {}).items()}
         self.power_save_enabled_map = {int(k): v for k, v in regmap.get("power_save_enabled_map", {}).items()}
         self.eco_mode_enabled_map = {int(k): v for k, v in regmap.get("eco_mode_enabled_map", {}).items()}
 
@@ -378,6 +398,17 @@ class InverterDevice:
         values["power_save_enabled"] = self.power_save_enabled_map.get(ps_raw) if ps_raw is not None else None
         eco_raw = values.get("eco_mode_enabled_raw")
         values["eco_mode_enabled"] = self.eco_mode_enabled_map.get(eco_raw) if eco_raw is not None else None
+
+        # fault_code/warning_code (registers 60/62) are 32-bit bitmasks, not
+        # single enum values -- same shape as app/eg4ll.py's battery
+        # warning_active/protection_active/error_active, so these carry the
+        # same field-naming convention for the dashboard to key off of.
+        fc_raw = values.get("fault_code")
+        if fc_raw is not None:
+            values["fault_active"] = _bit_names(fc_raw, self.fault_code_map)
+        wc_raw = values.get("warning_code")
+        if wc_raw is not None:
+            values["warning_active"] = _bit_names(wc_raw, self.warning_code_map)
 
         # Inverter clock (LCD setting 1), assembled from three packed holding
         # registers. Decoding is protocol parsing, not arithmetic, so it

@@ -94,6 +94,18 @@ input:
 
   # --- Status ---
   - {addr: 0,   key: state_raw,           type: u16, scale: 1,    unit: raw}
+  # fault_code/warning_code (60/62): 32-bit bitmasks, decoded into
+  # fault_active/warning_active in app/poller.py's _envelope() via
+  # fault_code_map/warning_code_map below -- same shape as app/eg4ll.py's
+  # battery warning_active/protection_active/error_active. Real-world trigger
+  # found this pair's real value: the LCD's Setting 22 alarm log (a 20-entry
+  # scrollable history we couldn't reach over Modbus at all -- see the dead
+  # end noted at the top of this file) showed repeated "A28" entries timed
+  # with the AC turning on; W028 in the manual's own warning table is
+  # "Inverter overload" -- exactly the EPS-overload behavior reported for
+  # this code across the EG4 community (diysolarforum threads on 6000XP
+  # W028). These two registers are this project's only way to see that
+  # LIVE, on this page, instead of only after the fact on the LCD.
   - {addr: 60,  key: fault_code,          type: u32, scale: 1,    unit: raw}
   - {addr: 62,  key: warning_code,        type: u32, scale: 1,    unit: raw}
 
@@ -495,3 +507,56 @@ power_save_enabled_map:
 eco_mode_enabled_map:
   0: false
   1: true
+
+# fault_code/warning_code (registers 60/62, 32-bit bitmasks): bit index N =
+# code ENNN (fault) or WNNN (warning) in the EG4 6000XP manual's own
+# section 14 error/warning tables (ManualsLib #3354868, pages 57-58).
+# NOT hardware-toggle-tested -- there's no safe way to force a real fault on
+# demand -- so treat this as best-effort until a given entry has actually
+# been seen live and cross-checked against the LCD's own alarm record (as
+# W028/"inverter_overload" now has been: it lines up exactly with the
+# repeated "A28" / EPS-overload entries the LCD's Setting 22 log showed,
+# timed with the AC turning on). Gaps (e.g. no bit 1, 4-7) are the manual's
+# own numbering, not an omission here -- those codes may not exist, or may
+# not have been in the fetched table. Keys are bit indices (0-31), not hex
+# masks -- see _bit_names in app/poller.py.
+fault_code_map:
+  0: internal_communication_fault
+  2: bat_on_mos_fail
+  3: ct_fail
+  8: can_communication_error_parallel
+  9: no_master_in_parallel_system
+  12: ups_output_short_circuit
+  13: ups_reserve_current
+  16: relay_fault
+  17: pv_short
+  18: internal_communication_fault_2
+  19: bus_voltage_too_high
+  20: eps_connection_fault
+  21: pv_voltage_too_high
+  22: over_current_internal
+  25: temperature_too_high
+  28: sync_signal_lost_parallel
+  29: sync_trigger_signal_lost_parallel
+  31: internal_communication_fault_4
+warning_code_map:
+  0: battery_communication_failure
+  1: afci_com_failure
+  2: afci_high
+  3: meter_communication_failure
+  4: battery_bms_fault
+  6: rsd_active
+  8: firmware_mismatch
+  9: fan_stuck
+  12: bat_on_mos
+  13: over_temperature
+  15: bat_reverse
+  18: ac_frequency_out_of_range
+  19: ac_inconsistent_in_parallel_system
+  20: pv_isolation_low
+  25: battery_voltage_high
+  26: battery_voltage_low
+  27: battery_open
+  28: inverter_overload
+  29: inverter_voltage_high
+  31: inverter_vdc_high

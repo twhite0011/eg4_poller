@@ -247,14 +247,17 @@ footer{margin-top:14px;font-family:var(--mono);font-size:10.5px;color:var(--dim)
 <div class="packs" id="packs"></div>
 
 <div class="card diag" style="margin-top:12px">
-  <h2>Battery diagnostics</h2>
+  <h2>Battery &amp; inverter diagnostics</h2>
   <div class="sub" style="font-family:var(--mono);font-size:11px;color:var(--muted);margin-bottom:10px">
     Status/warning/protection/error, decoded separately (see app/eg4ll.py --
     Cubix packs only carry one combined protection bitmask, no separate
-    warning/error registers, so those columns read "—" for them). Every
-    transition here is also logged server-side (app/derive.py's fault-change
-    log), so a fault that clears before you check this page still leaves a
-    trace in docker logs / InfluxDB.
+    warning/error registers, so those columns read "—" for them). The
+    inverter row decodes its own fault_code/warning_code registers
+    (app/poller.py) the same way -- it has no "protection" register of its
+    own, so that column always reads "—" there. Every transition here is
+    also logged server-side (app/derive.py's fault-change log), so a fault
+    that clears before you check this page still leaves a trace in docker
+    logs / InfluxDB.
   </div>
   <table>
     <thead><tr><th>Pack</th><th>Status</th><th>Warning</th><th>Protection</th><th>Error</th></tr></thead>
@@ -781,8 +784,22 @@ function diagRow(id, d){
     <td class="na">—</td>
   </tr>`;
 }
+// Inverter's own fault_code/warning_code (app/poller.py's _bit_names decode,
+// registers 60/62) -- same table, one more row. No "protection" register on
+// the inverter side, so that column is always "—" here, same convention as
+// the Cubix packs' missing warning/error columns above.
+function invDiagRow(inv){
+  return `<tr><td class="pack">Inverter</td>
+    ${diagCell(inv.state, false)}
+    ${diagCell(inv.warning_active, !!inv.warning_active)}
+    <td class="na">—</td>
+    ${diagCell(inv.fault_active, !!inv.fault_active)}
+  </tr>`;
+}
 const renderDiag = () =>
-  $("diagBody").innerHTML = Object.keys(S.packs).sort().map(id=>diagRow(id,S.packs[id])).join("")
+  $("diagBody").innerHTML =
+    (S.inverter_1 ? invDiagRow(S.inverter_1) : "") +
+    Object.keys(S.packs).sort().map(id=>diagRow(id,S.packs[id])).join("")
     || `<tr><td colspan="5" style="color:var(--dim)">no packs reporting yet</td></tr>`;
 
 function renderFooter(){
