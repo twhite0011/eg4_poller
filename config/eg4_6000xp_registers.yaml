@@ -229,13 +229,28 @@ holding:
   # On" (Disabled/Time/Voltage/SOC/Voltage+Time/SOC+Time); bits 0x30 (shifted
   # 4, masked to 2 bits -> codes 0-2) = "Discharge Control"
   # (Voltage/SOC/Both) -- code 1 here is exactly the "SOC" mode Setting 10's
-  # scan already confirmed. CONFIRMED against the real LCD: both the bit
-  # position (from the differential scan) and the label text (ESPHome's
-  # wording) read correctly. Decoded via ac_charge_mode_map/
+  # scan already confirmed. Decoded via ac_charge_mode_map/
   # discharge_control_map below, same mechanism as state_map for register 0.
   # No min/max/writable: reading three sub-fields of a shared register is
   # safe; WRITING one without a read-modify-write over the whole word would
   # clobber the others, which is exactly why this stays read-only for now.
+  #
+  # ac_charge_mode_raw (bits 0x0E): FULLY CONFIRMED, all six codes, by a
+  # single round-trip differential scan through every position the LCD's AC
+  # Charge screen scrolls through -- dis -> s-r -> u-r -> soc -> vol -> r-in,
+  # ending back at the exact same raw value (146) the scan started from.
+  # Each LCD label was cross-checked both by the raw bit pattern AND by
+  # which fields the LCD then prompted for (SOC-only vs voltage-only vs
+  # both-plus-times), which is why the mapping below is a name, not just the
+  # LCD's cryptic abbreviation:
+  #   0 dis   -> disabled        (nothing to configure)
+  #   1 r-in  -> time            (times only)
+  #   2 vol   -> voltage         (voltage low/high only)
+  #   3 soc   -> soc             (SOC low/high only)
+  #   4 u-r   -> voltage_time    (voltage low/high + times)
+  #   5 s-r   -> soc_time        (SOC low/high + times)
+  # This also resolves the earlier registers.py-flagged discrepancy (a
+  # conflicting 3-value scheme) definitively in favor of the mapping below.
   #
   # bit 7 (0x80) is a THIRD field this project found by differential scan,
   # not documented by the ESPHome source: 0x92 in Li-ion -> 0x02 in
