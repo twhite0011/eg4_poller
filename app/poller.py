@@ -150,7 +150,14 @@ def _bit_names(raw: int, names: dict[int, str]) -> str:
     (0-31), not hex mask -- same shape/output as app/eg4ll.py's own
     _bit_names, just indexed differently since that one's tables are 16-bit
     hex masks and these (fault_code/warning_code) are 32-bit bit indices
-    taken straight from the manual's ENNN/WNNN numbering."""
+    taken straight from the manual's ENNN/WNNN numbering.
+
+    `raw` comes in as a float even for whole numbers -- decode() always
+    multiplies by reg.scale (typed float) and adds reg.offset (also float),
+    so a u32 register with scale=1 still decodes to e.g. 0.0, not 0, and a
+    bare `&` on that raises TypeError. Cast to int here rather than at every
+    call site."""
+    raw = int(raw)
     return ",".join(name for bit, name in names.items() if raw & (1 << bit))
 
 
