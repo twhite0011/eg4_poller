@@ -18,6 +18,22 @@
 # type: u16 | s16 | u32 | s32   (u32/s32 = two consecutive regs, low word first)
 # scale: multiplier applied to raw value
 # UNVERIFIED entries are marked; check against SA before trusting.
+#
+# DEAD END, documented so it isn't retried: the LCD's Setting 22 (Error/Alarm
+# Record) scrolls through a 20-entry log (code + timestamp per entry, e.g.
+# "A28  9/2/2026 01:12:39"). Searched for it two ways and found nothing:
+# (1) a full input-register sweep, addr 0-999, for the exact date/time raw
+# values five known log entries would produce under the same MM/YY,HH/DD,
+# SS/MM packing the confirmed clock registers (12/13/14) use, tried in both
+# byte orders and BCD; (2) the same search across the full holding range.
+# Zero matches (one apparent hit was the live clock registers coincidentally
+# equalling one entry's timestamp at the moment of the dump -- not the log).
+# Conclusion: this log is very likely NOT exposed as plain sequential Modbus
+# registers at all -- probably local to the LCD's own firmware/NVRAM,
+# fetched by the vendor's app (if at all) through a different mechanism than
+# the FC3/FC4 register reads this whole file is built on. Not worth another
+# blind scan without a different tool (RS485 bus sniffing while the vendor
+# app fetches history, if that's ever tried).
 
 input:
   # --- PV ---
