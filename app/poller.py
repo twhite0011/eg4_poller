@@ -239,6 +239,7 @@ class InverterDevice:
         # state_map, just for a different register.
         self.ac_charge_mode_map = {int(k): v for k, v in regmap.get("ac_charge_mode_map", {}).items()}
         self.discharge_control_map = {int(k): v for k, v in regmap.get("discharge_control_map", {}).items()}
+        self.gen_charge_basis_map = {int(k): v for k, v in regmap.get("gen_charge_basis_map", {}).items()}
         self.battery_type_map = {int(k): v for k, v in regmap.get("battery_type_map", {}).items()}
         self.ac_couple_enabled_map = {int(k): v for k, v in regmap.get("ac_couple_enabled_map", {}).items()}
         self.buzzer_enabled_map = {int(k): v for k, v in regmap.get("buzzer_enabled_map", {}).items()}
@@ -395,6 +396,8 @@ class InverterDevice:
         values["ac_charge_mode"] = self.ac_charge_mode_map.get(acm_raw) if acm_raw is not None else None
         dc_raw = values.get("discharge_control_raw")
         values["discharge_control"] = self.discharge_control_map.get(dc_raw) if dc_raw is not None else None
+        gcb_raw = values.get("gen_charge_basis_raw")
+        values["gen_charge_basis"] = self.gen_charge_basis_map.get(gcb_raw) if gcb_raw is not None else None
         bt_raw = values.get("battery_type_raw")
         values["battery_type"] = self.battery_type_map.get(bt_raw) if bt_raw is not None else None
         ace_raw = values.get("ac_couple_enabled_raw")

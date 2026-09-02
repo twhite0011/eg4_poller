@@ -237,8 +237,27 @@ holding:
   # 125 A is the inverter's ceiling. The BMS also caps this over CAN, so a
   # high value here is requested, not guaranteed.
   - {addr: 168, key: set_ac_charge_current,    type: u16, scale: 1, unit: A,   min: 0,  max: 125, writable: true, setting: 6}
+  # Generator charge start/stop VOLTAGE (register 194/195) -- the
+  # voltage-basis counterpart to the SOC pair below, used when
+  # gen_charge_basis (register 120 bit 7) = voltage. CONFIRMED both
+  # directions by differential scan (46.4->46.5, 48.0->48.1, both cleanly
+  # isolated single-register changes, round-tripped back). Sits directly
+  # before the SOC pair, same adjacency pattern as the AC-charge voltage
+  # pair (158/159) sitting before ITS SOC pair (160/161).
+  - {addr: 194, key: gen_start_voltage,  type: u16, scale: 0.1, unit: V, setting: 25}
+  - {addr: 195, key: gen_stop_voltage,   type: u16, scale: 0.1, unit: V, setting: 25}
   - {addr: 196, key: set_gen_start_soc,        type: u16, scale: 1, unit: pct, min: 5,  max: 95, writable: true, setting: 25}
   - {addr: 197, key: set_gen_stop_soc,         type: u16, scale: 1, unit: pct, min: 20, max: 100, writable: true, setting: 25}
+  # Setting 25 also shows two time windows (P1, P2) on the LCD -- DEAD END,
+  # documented so it isn't retried: changed P1's start time on the LCD
+  # (00:00 -> 01:00, confirmed changed and re-confirmed on screen) and
+  # re-scanned the full 0-249 holding range twice; nothing moved except the
+  # clock. The manual doesn't mention this field at all either. Likely
+  # vestigial LCD UI (carried over from a firmware/model lineage where it
+  # did something) that doesn't write to any Modbus-visible register on
+  # this unit -- same conclusion as the Setting 22 alarm log, though with
+  # less certainty since this is only a negative result over one address
+  # range, not a value-signature search like that one.
   # Time windows are packed BCD-ish (hour in low byte, minute in high byte).
   # Decoded in code; verify against the inverter LCD before trusting.
   # Writable: the decoded values match the LCD schedule exactly, which is
@@ -292,17 +311,55 @@ holding:
   # This also resolves the earlier registers.py-flagged discrepancy (a
   # conflicting 3-value scheme) definitively in favor of the mapping below.
   #
-  # bit 7 (0x80) is a THIRD field this project found by differential scan,
-  # not documented by the ESPHome source: 0x92 in Li-ion -> 0x02 in
-  # Lead-Acid -> 0x92 back in Li-ion (register 90-135 otherwise identical
-  # across the round trip, confirming a clean toggle, not incidental drift).
-  # CONFIRMED both directions on the real LCD -- this is the battery type
-  # bit. Switching it also resets bits 0x30 (discharge control, back to
-  # Voltage) and register 99 (charge voltage, to that chemistry's default)
-  # as side effects of the LCD's own battery-type wizard, not bugs here.
+  # bit 7 (0x80) is NOT battery type -- RETRACTED, see below. It's the
+  # generator-charge basis (LCD Setting 25's SOC/Voltage selector, the same
+  # role bit 4 above plays for Setting 10): CONFIRMED both directions by two
+  # separate clean differential scans, each an isolated single-bit change
+  # with nothing else in the full 0-249 holding range moving (Setting 25's
+  # basis SOC->Voltage: reg120 146->18, and back: 18->146). Decoded via
+  # gen_charge_basis_map below.
+  #
+  # RETRACTION: this project previously called bit 7 "battery_type" here,
+  # "confirmed both directions" by a Li-ion<->Lead-Acid round trip
+  # (0x92<->0x02). That round trip was real, but the conclusion was wrong --
+  # both bits that changed in it (4 and 7) are now independently, cleanly
+  # confirmed elsewhere as OTHER fields (discharge_control above, and
+  # gen_charge_basis here) that the LCD's battery-type wizard happens to
+  # reset as a side effect, the same way it resets register 99's charge
+  # voltage. Re-tested 2026-09-02 with the two confounds already known and
+  # excluded: a fresh Li-ion->Lead-Acid->No-Battery->Li-ion sequence showed
+  # bits 4/7 moving in lockstep with Setting 10 and Setting 25's OWN
+  # independently-confirmed values every time, never independently -- so
+  # there is no residual "battery type" signal left in this register at
+  # all. The real battery-type field turned out to live in HOLDING register
+  # 0 instead -- see battery_type_raw below, a completely different
+  # address, previously unmapped here.
   - {addr: 120, key: ac_charge_mode_raw,     type: u16, scale: 1, shift: 1, bitmask: 0x07, unit: raw}
   - {addr: 120, key: discharge_control_raw,  type: u16, scale: 1, shift: 4, bitmask: 0x03, unit: raw}
-  - {addr: 120, key: battery_type_raw,       type: u16, scale: 1, shift: 7, bitmask: 0x01, unit: raw}
+  - {addr: 120, key: gen_charge_basis_raw,   type: u16, scale: 1, shift: 7, bitmask: 0x01, unit: raw}
+
+  # --- Battery type (LCD setting 3) -- CORRECTED address ------------------
+  # HOLDING register 0 -- not the input register 0 this project already
+  # tracks as state_raw (that's the working-mode word; this is a completely
+  # separate address in a different register space, previously unmapped
+  # here). Matches LXP_REGISTERS.txt's documented "0-1 MODEL" register,
+  # which it describes as packing several device-descriptor fields
+  # (lithiumType, powerRating, leadAcidType, ruleMask, batteryType,
+  # meterBrand, measurement, rule) together -- explicitly flagged there as
+  # "not sure how to decode these yet". This project hasn't cracked the
+  # full bit layout either, but bits 8-12 (5 bits, mask 0x1F00) move
+  # cleanly with battery type and nothing else, so the raw 5-bit VALUE is
+  # exposed here even without knowing its internal sub-structure -- same
+  # spirit as state_map for input register 0, a raw-value lookup table
+  # rather than a bit-by-bit decode.
+  # CONFIRMED via a clean 4-state round trip (2026-09-02): Li-ion(10) ->
+  # Lead-Acid(21) -> No Battery(0) -> Li-ion(10), holding registers
+  # otherwise identical at each step apart from the clock and the known
+  # side effects (register 99 charge voltage, register 120 bits 4/7, and
+  # -- new finding from the No-Battery leg -- registers 147/204 manual
+  # capacity reset to 50). Read-only: this register almost certainly packs
+  # other fields (see the list above) that a plain write would clobber.
+  - {addr: 0,   key: battery_type_raw, type: u16, scale: 1, shift: 8, bitmask: 0x1F, unit: raw}
 
   # --- Manually-entered battery capacity (LCD setting unconfirmed) --------
   # CONFIRMED by differential scan, not a candidate guess: switching to
@@ -503,11 +560,20 @@ discharge_control_map:
   0: voltage
   1: soc
   2: both
-# battery_type_raw (register 120 bit 7): 1 in Li-ion, 0 in Lead-Acid --
-# confirmed both directions by differential scan.
+# gen_charge_basis_raw (register 120 bit 7): 0=voltage, 1=soc -- confirmed
+# both directions by differential scan (Setting 25's SOC/Voltage selector).
+gen_charge_basis_map:
+  0: voltage
+  1: soc
+# battery_type_raw (HOLDING register 0, bits 8-12): the internal bit
+# structure of this 5-bit field is NOT decoded (matches LXP_REGISTERS.txt's
+# own admitted uncertainty about this register) -- these are just the three
+# raw values seen so far, confirmed by a real 4-state round trip. Treat any
+# other raw value as unknown, not an error.
 battery_type_map:
-  0: lead_acid
-  1: lithium
+  0: no_battery
+  10: lithium
+  21: lead_acid
 # ac_couple_enabled_raw (register 179 bit 11): 0=off, 1=on -- confirmed both
 # directions by differential scan.
 ac_couple_enabled_map:
