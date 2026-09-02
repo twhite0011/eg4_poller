@@ -256,6 +256,8 @@ class InverterDevice:
         self.warning_code_map = {int(k): v for k, v in regmap.get("warning_code_map", {}).items()}
         self.power_save_enabled_map = {int(k): v for k, v in regmap.get("power_save_enabled_map", {}).items()}
         self.eco_mode_enabled_map = {int(k): v for k, v in regmap.get("eco_mode_enabled_map", {}).items()}
+        self.fan1_slope_enabled_map = {int(k): v for k, v in regmap.get("fan1_slope_enabled_map", {}).items()}
+        self.fan2_slope_enabled_map = {int(k): v for k, v in regmap.get("fan2_slope_enabled_map", {}).items()}
 
         # Catch an address defined twice in the same space. Sharing an
         # address is legitimate ONLY for packed sub-fields, which are
@@ -405,6 +407,10 @@ class InverterDevice:
         values["power_save_enabled"] = self.power_save_enabled_map.get(ps_raw) if ps_raw is not None else None
         eco_raw = values.get("eco_mode_enabled_raw")
         values["eco_mode_enabled"] = self.eco_mode_enabled_map.get(eco_raw) if eco_raw is not None else None
+        f1s_raw = values.get("fan1_slope_enabled_raw")
+        values["fan1_slope_enabled"] = self.fan1_slope_enabled_map.get(f1s_raw) if f1s_raw is not None else None
+        f2s_raw = values.get("fan2_slope_enabled_raw")
+        values["fan2_slope_enabled"] = self.fan2_slope_enabled_map.get(f2s_raw) if f2s_raw is not None else None
 
         # fault_code/warning_code (registers 60/62) are 32-bit bitmasks, not
         # single enum values -- same shape as app/eg4ll.py's battery

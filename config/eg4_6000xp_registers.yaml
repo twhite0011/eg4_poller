@@ -375,6 +375,30 @@ holding:
   - {addr: 110, key: power_save_enabled_raw, type: u16, scale: 1, shift: 14, bitmask: 0x01, unit: raw}
   - {addr: 110, key: eco_mode_enabled_raw,   type: u16, scale: 1, shift: 15, bitmask: 0x01, unit: raw}
 
+  # --- Fan speed (LCD setting 24) -------------------------------------------
+  # Register 178: two fans packed one per byte, each byte itself packing a
+  # 7-bit speed percentage and a 1-bit slope-enable flag: byte = (pct << 1) |
+  # slope. Low byte = Fan 1, high byte = Fan 2 -- worked out and CONFIRMED
+  # live: base 0x8D8D (both fans 70%, slope on -- coincidentally identical
+  # bytes, which is what made the packing obvious once one fan changed).
+  # Fan 1 speed 70%->80%: 0x8D8D -> 0x8DA1 (low byte 141->161 = (80<<1)|1,
+  # high byte unchanged). Fan 1 slope on->off, same 80%: 0x8DA1 -> 0x8DA0
+  # (low byte 161->160, bit 0 only). Fan 2 speed 70%->80%, Fan 1 still at
+  # 80%/slope-off: predicted 0xA1A0 BEFORE reading it back, and that's
+  # exactly what came back -- high byte 161 = (80<<1)|1, low byte unchanged
+  # at 160. Round-tripped back to the exact starting 0x8D8D (both fans back
+  # to 70%/slope-on). Fan 2's slope bit specifically was never toggled in
+  # isolation (the round trip went straight from testing Fan 2's speed back
+  # to the original values) -- inferred by the same byte-packing formula
+  # already confirmed for Fan 1 and for Fan 2's own speed field, not an
+  # independent toggle test the way the other three fields here are.
+  # Read-only: same read-modify-write concern as every other packed register
+  # in this file -- two more sub-fields share each of these two bytes.
+  - {addr: 178, key: fan1_slope_enabled_raw, type: u16, scale: 1, shift: 0, bitmask: 0x01, unit: raw}
+  - {addr: 178, key: fan1_speed_pct,         type: u16, scale: 1, shift: 1, bitmask: 0x7F, unit: pct}
+  - {addr: 178, key: fan2_slope_enabled_raw, type: u16, scale: 1, shift: 8, bitmask: 0x01, unit: raw}
+  - {addr: 178, key: fan2_speed_pct,         type: u16, scale: 1, shift: 9, bitmask: 0x7F, unit: pct}
+
   # --- AC voltage range (LCD setting 13) -----------------------------------
   # APL (Appliance, 90-280 V) vs UPS (170-280 V) input-voltage acceptance
   # range. Register 146 -- NOT packed, a plain scalar register on its own
@@ -505,6 +529,16 @@ power_save_enabled_map:
   0: false
   1: true
 eco_mode_enabled_map:
+  0: false
+  1: true
+# fan1_slope_enabled_raw / fan2_slope_enabled_raw (register 178 bits 0/8):
+# 0=off, 1=on. Fan 1 confirmed both directions by differential scan; Fan 2
+# inferred by the same confirmed byte-packing formula, not independently
+# toggled -- see the register 178 comment above.
+fan1_slope_enabled_map:
+  0: false
+  1: true
+fan2_slope_enabled_map:
   0: false
   1: true
 
