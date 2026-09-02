@@ -310,6 +310,21 @@ holding:
   # clobber that unknown bit 12, same reasoning as register 120 above.
   - {addr: 179, key: ac_couple_enabled_raw, type: u16, scale: 1, shift: 11, bitmask: 0x01, unit: raw}
 
+  # --- Inverter buzzer (LCD setting 5) -------------------------------------
+  # Register 110 bit 7 (0x0080). CONFIRMED both directions by differential
+  # scan: on=0x81 -> off=0x01 -> on=0x81, holding registers otherwise
+  # identical across the round trip (just the clock ticking) -- and audibly
+  # confirmed too, the panel's touch-beep stopped with the register and came
+  # back with it. Sourced from a pylxpweb-style registers.py's FUNC_BUZZER_EN
+  # (SNA cloud decode + constant raw 0x0080, corroborated lineage-wide by a
+  # separate ant0nkr/lxp_modbus-derived table); this project's own toggle
+  # test is now the stronger, hardware-verified evidence for this unit.
+  # Register 110 has other, unrelated bits still undocumented here (0/1/2 are
+  # named by LXP_REGISTERS.txt as PV-grid-off/fast-zero-export/micro-grid,
+  # unconfirmed on this unit) -- read-only rather than writable, same
+  # read-modify-write concern as registers 120/179 above.
+  - {addr: 110, key: buzzer_enabled_raw, type: u16, scale: 1, shift: 7, bitmask: 0x01, unit: raw}
+
   # --- Candidates: addresses NOT yet confirmed against this LCD -----------
   # All read-only (no min/max/writable) until verified the same way every
   # other register in this file was: change it on the panel, watch this
@@ -410,5 +425,10 @@ battery_type_map:
 # ac_couple_enabled_raw (register 179 bit 11): 0=off, 1=on -- confirmed both
 # directions by differential scan.
 ac_couple_enabled_map:
+  0: false
+  1: true
+# buzzer_enabled_raw (register 110 bit 7): 0=off, 1=on -- confirmed both
+# directions by differential scan, audibly verified too.
+buzzer_enabled_map:
   0: false
   1: true
