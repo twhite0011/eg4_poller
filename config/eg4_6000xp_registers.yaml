@@ -325,6 +325,18 @@ holding:
   # read-modify-write concern as registers 120/179 above.
   - {addr: 110, key: buzzer_enabled_raw, type: u16, scale: 1, shift: 7, bitmask: 0x01, unit: raw}
 
+  # --- AC voltage range (LCD setting 13) -----------------------------------
+  # APL (Appliance, 90-280 V) vs UPS (170-280 V) input-voltage acceptance
+  # range. Register 146 -- NOT packed, a plain scalar register on its own
+  # (unlike 110/120/179 above), sourced as LINE_MODE_INPUT by
+  # LXP_REGISTERS.txt. CONFIRMED both directions by differential scan:
+  # UPS=1 -> APL=0 -> UPS=1, holding registers otherwise identical across the
+  # round trip (just the clock ticking). Read-only for now not because of a
+  # packing risk, but because this page has no enum/dropdown control yet --
+  # every writable row here is numeric. Worth making writable if that's
+  # wanted; would need a small UI addition, not a read-modify-write concern.
+  - {addr: 146, key: ac_voltage_range_raw, type: u16, scale: 1, unit: raw}
+
   # --- Candidates: addresses NOT yet confirmed against this LCD -----------
   # All read-only (no min/max/writable) until verified the same way every
   # other register in this file was: change it on the panel, watch this
@@ -432,3 +444,8 @@ ac_couple_enabled_map:
 buzzer_enabled_map:
   0: false
   1: true
+# ac_voltage_range_raw (register 146): 0=APL (90-280V), 1=UPS (170-280V) --
+# confirmed both directions by differential scan.
+ac_voltage_range_map:
+  0: apl
+  1: ups
