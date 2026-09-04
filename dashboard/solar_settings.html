@@ -288,6 +288,21 @@ const GROUPS = [
       ["set_gen_stop_soc","End SOC","%",20,100,1,"Manual range 20–100%."],
     ]},
 
+  { num: 27, title: "PV isolation protection", sub: "Read-only here -- see the row below for why.",
+    rows: [] },
+
+  { num: 28, title: "RSD function", sub: "Rapid Shutdown. Read-only here -- see the row below for why.",
+    rows: [] },
+
+  { num: 29, title: "AFCI protection", sub: "Also carries a nested \"AFCI Clear\" toggle -- that one's a dead end, always on and can't be switched off. Read-only here -- see the row below for why.",
+    rows: [] },
+
+  { num: 30, title: "Gen boost", sub: "Read-only here -- see the row below for why.",
+    rows: [] },
+
+  { num: 31, title: "Smart load", sub: "Drives a dedicated relay output terminal for a secondary/non-critical load -- irrelevant unless something's physically wired to it. Read-only here -- see the rows below for why.",
+    rows: [] },
+
   { num: 32, title: "AC couple", sub: "Only relevant with an AC-coupled PV source. CONFIRMED against the LCD, including the setting number itself.",
     rows: [
       ["set_ac_couple_start_soc","Start SOC","%",0,101,1,
@@ -312,6 +327,24 @@ const READONLY = [
     "Register 110 bit 14. CONFIRMED both directions by a two-stage differential scan that isolated it from the nested Eco Mode toggle below: both off -> this only on -> both on -> both off, each transition changing exactly one bit. Not writable, same reason as the buzzer above -- other bits in register 110 are still unmapped on this unit."],
   [20, "eco_mode_enabled", "Eco Mode enabled", "",
     "Register 110 bit 15. CONFIRMED both directions the same way as Power Save Function above -- a genuinely separate bit, toggleable independently of it (the LCD lets this stay enabled even with Setting 20 itself off, which is a real firmware quirk, not a page bug). Not writable, same reason as the buzzer above."],
+  [27, "pv_isolation_protection_enabled", "PV isolation protection enabled", "",
+    "Register 21 bit 12. CONFIRMED both directions by differential scan: on=4993 -> off=897 -> on=4993, exactly bit 12, holding registers otherwise identical across the round trip. Register 21 is a 16-bit function-enable bitmask cross-validated bit-for-bit against two independent sources. Not writable: other bits in this register aren't mapped here yet."],
+  [28, "rsd_enabled", "RSD function enabled", "",
+    "Register 179 bit 14. CONFIRMED both directions by differential scan: on=4096 -> off=20480 -> on=4096, bit 14 only. The underlying bit is actually a 'disable' flag (0=on, 1=off) -- inverted here so the displayed field matches every other _enabled field's polarity on this page. Not writable, same packed-register reasoning as the rest of register 179."],
+  [29, "afci_protection_enabled", "AFCI protection enabled", "",
+    "Register 179 bit 12. CONFIRMED both directions by differential scan: on=4096 -> off=0 -> on=4096, bit 12 only. This resolves the AC-couple row's old 'unexplained neighbor bit' note above -- that was this bit, just enabled throughout that earlier test. Not writable, same packed-register reasoning as the rest of register 179."],
+  [30, "gen_boost_enabled", "Gen boost enabled", "",
+    "Register 179 bit 8. CONFIRMED both directions by differential scan: off=4096 -> on=4352 -> off=4096, bit 8 only. Not writable, same packed-register reasoning as the rest of register 179."],
+  [31, "smart_load_enabled", "Smart load enabled", "",
+    "Register 179 bit 13. CONFIRMED both directions by differential scan: off=4096 -> on=12288 -> off=4096, bit 13 only. Not writable, same packed-register reasoning as the rest of register 179."],
+  [31, "smart_load_grid_on_range_enabled", "Smart load grid-on-range enabled", "",
+    "Register 179 bit 15. CONFIRMED both directions by differential scan, tested with the master enable above already on: 12288 -> 45056 -> 12288, bit 15 only -- the same off-can-outlive-parent nesting already seen with Eco Mode under Power Save Function. Not writable, same packed-register reasoning as the rest of register 179."],
+  [31, "smart_load_on_soc", "Smart load on SOC", "%",
+    "Register 215. CONFIRMED by differential scan (90% default -> 95%, isolated single-register change)."],
+  [31, "smart_load_off_soc", "Smart load off SOC", "%",
+    "Register 216. CONFIRMED by differential scan (60% default -> 55%, isolated single-register change)."],
+  [31, "smart_load_pv_threshold_kw", "Smart load PV threshold", "kW",
+    "Register 217. CONFIRMED by differential scan (0.5 kW default -> 1.0 kW, raw 5 -> 10, isolated single-register change)."],
   [24, "fan1_speed_pct", "Fan 1 speed", "%",
     "Register 178, low byte bits 1-7. CONFIRMED both directions by differential scan (70% -> 80% -> 70%). Byte packs (speed << 1) | slope -- see the fan1_slope_enabled row below for the other half of this same byte. Not writable, same packed-register reasoning as everything else on this page."],
   [24, "fan1_slope_enabled", "Fan 1 slope enabled", "",

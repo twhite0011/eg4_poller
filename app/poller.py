@@ -259,6 +259,12 @@ class InverterDevice:
         self.eco_mode_enabled_map = {int(k): v for k, v in regmap.get("eco_mode_enabled_map", {}).items()}
         self.fan1_slope_enabled_map = {int(k): v for k, v in regmap.get("fan1_slope_enabled_map", {}).items()}
         self.fan2_slope_enabled_map = {int(k): v for k, v in regmap.get("fan2_slope_enabled_map", {}).items()}
+        self.pv_isolation_protection_enabled_map = {int(k): v for k, v in regmap.get("pv_isolation_protection_enabled_map", {}).items()}
+        self.rsd_enabled_map = {int(k): v for k, v in regmap.get("rsd_enabled_map", {}).items()}
+        self.afci_protection_enabled_map = {int(k): v for k, v in regmap.get("afci_protection_enabled_map", {}).items()}
+        self.gen_boost_enabled_map = {int(k): v for k, v in regmap.get("gen_boost_enabled_map", {}).items()}
+        self.smart_load_enabled_map = {int(k): v for k, v in regmap.get("smart_load_enabled_map", {}).items()}
+        self.smart_load_grid_on_range_enabled_map = {int(k): v for k, v in regmap.get("smart_load_grid_on_range_enabled_map", {}).items()}
 
         # Catch an address defined twice in the same space. Sharing an
         # address is legitimate ONLY for packed sub-fields, which are
@@ -414,6 +420,18 @@ class InverterDevice:
         values["fan1_slope_enabled"] = self.fan1_slope_enabled_map.get(f1s_raw) if f1s_raw is not None else None
         f2s_raw = values.get("fan2_slope_enabled_raw")
         values["fan2_slope_enabled"] = self.fan2_slope_enabled_map.get(f2s_raw) if f2s_raw is not None else None
+        pvi_raw = values.get("pv_isolation_protection_enabled_raw")
+        values["pv_isolation_protection_enabled"] = self.pv_isolation_protection_enabled_map.get(pvi_raw) if pvi_raw is not None else None
+        rsd_raw = values.get("rsd_enabled_raw")
+        values["rsd_enabled"] = self.rsd_enabled_map.get(rsd_raw) if rsd_raw is not None else None
+        afci_raw = values.get("afci_protection_enabled_raw")
+        values["afci_protection_enabled"] = self.afci_protection_enabled_map.get(afci_raw) if afci_raw is not None else None
+        gb_raw = values.get("gen_boost_enabled_raw")
+        values["gen_boost_enabled"] = self.gen_boost_enabled_map.get(gb_raw) if gb_raw is not None else None
+        sl_raw = values.get("smart_load_enabled_raw")
+        values["smart_load_enabled"] = self.smart_load_enabled_map.get(sl_raw) if sl_raw is not None else None
+        slgor_raw = values.get("smart_load_grid_on_range_enabled_raw")
+        values["smart_load_grid_on_range_enabled"] = self.smart_load_grid_on_range_enabled_map.get(slgor_raw) if slgor_raw is not None else None
 
         # fault_code/warning_code (registers 60/62) are 32-bit bitmasks, not
         # single enum values -- same shape as app/eg4ll.py's battery

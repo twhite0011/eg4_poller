@@ -390,9 +390,12 @@ holding:
   # disproven register-77 candidate): off=0x1000 -> on=0x1800 -> off=0x1000,
   # bit 11 (0x0800) only, with the entire holding space otherwise byte-for-
   # byte identical across the round trip (just the clock ticking). Bit 12
-  # (0x1000) is set in both states -- an unexplained neighbor, unrelated to
-  # this toggle. Read-only rather than writable: a plain 0/1 write would
-  # clobber that unknown bit 12, same reasoning as register 120 above.
+  # (0x1000) was set in both states of that test -- since resolved: it's
+  # AFCI Protection (Setting 29, see afci_protection_enabled_raw below),
+  # which happened to be enabled throughout the AC-couple test, not an
+  # unexplained neighbor. Read-only rather than writable: a plain 0/1 write
+  # would clobber that and register 179's other bits, same reasoning as
+  # register 120 above.
   - {addr: 179, key: ac_couple_enabled_raw, type: u16, scale: 1, shift: 11, bitmask: 0x01, unit: raw}
 
   # --- Inverter buzzer (LCD setting 5) -------------------------------------
@@ -467,6 +470,68 @@ holding:
   # every writable row here is numeric. Worth making writable if that's
   # wanted; would need a small UI addition, not a read-modify-write concern.
   - {addr: 146, key: ac_voltage_range_raw, type: u16, scale: 1, unit: raw}
+
+  # --- Protection/safety toggles (LCD settings 27-31) -----------------------
+  # Settings 26-31 are a run of simple enable/disable safety and load-
+  # management functions. Setting 26 (N-G Bond) was NOT tested -- it can't
+  # be toggled without taking the system offline, so it's skipped entirely
+  # here rather than guessed at.
+  #
+  # PV Isolation Protection (Setting 27): register 21 bit 12 (0x1000).
+  # CONFIRMED both directions by differential scan: on=4993 -> off=897 ->
+  # on=4993, exactly bit 12, holding registers otherwise identical across
+  # the round trip. Register 21 itself is a 16-bit function-enable bitmask
+  # cross-validated bit-for-bit against BOTH other sources this project has
+  # used (LXP_REGISTERS.txt's LSB/MSB byte breakdown and registers.py's
+  # REGISTER_TO_PARAM_KEYS table agree on 14 of 16 bits); registers.py names
+  # this bit FUNC_ISO_EN, which is what led to testing it here.
+  - {addr: 21,  key: pv_isolation_protection_enabled_raw, type: u16, scale: 1, shift: 12, bitmask: 0x01, unit: raw}
+
+  # RSD Function (Setting 28): register 179 bit 14 (0x4000). CONFIRMED both
+  # directions by differential scan: on=4096 -> off=20480 -> on=4096, bit 14
+  # only. registers.py names this bit's neighborhood FUNC_RSD_DISABLE (a
+  # "disable" flag, not "enable") -- consistent with what was observed: the
+  # bit is 0 while RSD is ON and 1 while it's OFF. Decoded here as a
+  # positive-sense "enabled" field (rsd_enabled_map inverts the raw bit)
+  # to match every other _enabled field's polarity on this page, with the
+  # raw key name kept literal so the inversion is visible, not hidden.
+  - {addr: 179, key: rsd_enabled_raw, type: u16, scale: 1, shift: 14, bitmask: 0x01, unit: raw}
+
+  # AFCI Protection (Setting 29): register 179 bit 12 (0x1000). CONFIRMED
+  # both directions by differential scan: on=4096 -> off=0 -> on=4096, bit
+  # 12 only. This resolves a loose end from the AC-couple investigation --
+  # bit 12 was noted there as "set in both states, unexplained" (it was
+  # AFCI, which happened to be enabled throughout that whole test). The
+  # LCD's secondary "AFCI Clear" toggle is a DEAD END: it displays as
+  # enabled and cannot be switched off at all, so there's nothing to
+  # differentially scan for it.
+  - {addr: 179, key: afci_protection_enabled_raw, type: u16, scale: 1, shift: 12, bitmask: 0x01, unit: raw}
+
+  # Gen Boost (Setting 30): register 179 bit 8 (0x0100). CONFIRMED both
+  # directions by differential scan: off=4096 -> on=4352 -> off=4096, bit 8
+  # only.
+  - {addr: 179, key: gen_boost_enabled_raw, type: u16, scale: 1, shift: 8, bitmask: 0x01, unit: raw}
+
+  # Smart Load (Setting 31): drives a dedicated relay output terminal for a
+  # secondary/non-critical load, per the manual and community threads --
+  # nothing was physically connected to it during this test, hence why it
+  # was safe to toggle freely. Four sub-fields, all CONFIRMED by isolated
+  # differential scans (each a clean single-bit or single-register change,
+  # nothing else in the full holding range moving):
+  #   register 179 bit 13 (0x2000): the master enable. off=4096 -> on=12288.
+  #   register 179 bit 15 (0x8000): "Grid On Range", a second enable nested
+  #     under the master one, same off-can-outlive-parent pattern already
+  #     seen with Eco Mode under Power Save Function (Setting 20). Tested
+  #     with the master enable already on: 12288 -> 45056.
+  #   register 215 (pct): Smart Load On SOC. Default 90 -> tested to 95.
+  #   register 216 (pct): Smart Load Off SOC. Default 60 -> tested to 55.
+  #   register 217 (x0.1, kW): PV power threshold. Default 5 (0.5 kW) ->
+  #     tested to 10 (1.0 kW).
+  - {addr: 179, key: smart_load_enabled_raw, type: u16, scale: 1, shift: 13, bitmask: 0x01, unit: raw}
+  - {addr: 179, key: smart_load_grid_on_range_enabled_raw, type: u16, scale: 1, shift: 15, bitmask: 0x01, unit: raw}
+  - {addr: 215, key: smart_load_on_soc,  type: u16, scale: 1,   unit: pct}
+  - {addr: 216, key: smart_load_off_soc, type: u16, scale: 1,   unit: pct}
+  - {addr: 217, key: smart_load_pv_threshold_kw, type: u16, scale: 0.1, unit: kW}
 
   # --- Candidates: addresses NOT yet confirmed against this LCD -----------
   # All read-only (no min/max/writable) until verified the same way every
@@ -607,6 +672,32 @@ fan1_slope_enabled_map:
 fan2_slope_enabled_map:
   0: false
   1: true
+
+# Settings 27/29/30/31 (LCD safety/load toggles): plain 0=off, 1=on, all
+# confirmed both directions by differential scan.
+pv_isolation_protection_enabled_map:
+  0: false
+  1: true
+afci_protection_enabled_map:
+  0: false
+  1: true
+gen_boost_enabled_map:
+  0: false
+  1: true
+smart_load_enabled_map:
+  0: false
+  1: true
+smart_load_grid_on_range_enabled_map:
+  0: false
+  1: true
+# rsd_enabled_raw (register 179 bit 14): INVERTED from the raw bit -- the
+# bit itself is a "disable" flag (0=RSD on, 1=RSD off, matching
+# registers.py's FUNC_RSD_DISABLE naming), so this map flips it to a
+# positive-sense "enabled" field, consistent with every other _enabled
+# field's polarity on this page.
+rsd_enabled_map:
+  0: true
+  1: false
 
 # fault_code/warning_code (registers 60/62, 32-bit bitmasks): bit index N =
 # code ENNN (fault) or WNNN (warning) in the EG4 6000XP manual's own
