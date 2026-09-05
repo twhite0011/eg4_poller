@@ -497,6 +497,18 @@ holding:
   # value changed. Read-only: no write tested against this register yet.
   - {addr: 75,  key: pv_charger_end_pct, type: u16, scale: 1, unit: pct, setting: 37}
 
+  # --- Battery charger end (LCD setting 36) ---------------------------------
+  # Registers 227/228 -- a clean adjacent pair (SOC then voltage), matching
+  # registers.py's HOLD_SYSTEM_CHARGE_SOC_LIMIT (227) and the voltage limit
+  # it documents as the very next register. CONFIRMED by differential scan,
+  # both fields changed together in one test (101%/59.5V -> 96%/59.4V,
+  # nothing else in the holding range moving) and round-tripped back.
+  # A separate concept from PV charger end above -- confirmed unrelated:
+  # register 227 didn't move when register 75 (PV charger end) was tested,
+  # and vice versa here. Read-only: no write tested against either register.
+  - {addr: 227, key: battery_charger_end_pct,     type: u16, scale: 1,   unit: pct, setting: 36}
+  - {addr: 228, key: battery_charger_end_voltage, type: u16, scale: 0.1, unit: V,   setting: 36}
+
   # --- Protection/safety toggles (LCD settings 27-31) -----------------------
   # Settings 26-31 are a run of simple enable/disable safety and load-
   # management functions. Setting 26 (N-G Bond) was NOT tested -- it can't

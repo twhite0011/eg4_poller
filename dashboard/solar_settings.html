@@ -314,6 +314,9 @@ const GROUPS = [
        "Manual allows 0–101; 99/100 is the recommended value for frequency-shift AC coupling."],
     ]},
 
+  { num: 36, title: "Battery charger end", sub: "Read-only here -- see the rows below for why.",
+    rows: [] },
+
   { num: 37, title: "PV charger end", sub: "Read-only here -- see the row below for why.",
     rows: [] },
 
@@ -363,6 +366,10 @@ const READONLY = [
     "Register 146. CONFIRMED both directions by differential scan: UPS(1) -> APL(0) -> UPS(1), holding registers otherwise identical across the round trip (just the clock ticking). Not a packed/shared register like most other read-only rows here -- it's read-only simply because this page doesn't have an enum/dropdown control yet, not because writing it risks clobbering anything."],
   [5, "buzzer_enabled", "Buzzer enabled", "",
     "Register 110 bit 7. CONFIRMED both directions by differential scan: on=0x81 -> off=0x01 -> on=0x81, holding registers otherwise identical across the round trip (just the clock ticking) -- and audibly confirmed too, the panel's touch-beep stopped and came back with it. Not writable: register 110 has other, unrelated bits not yet mapped on this unit, and writing this one without a read-modify-write over the whole word would risk clobbering them."],
+  [36, "battery_charger_end_pct", "Battery charger end SOC", "%",
+    "Register 227. CONFIRMED by differential scan, changed together with the voltage row below in one test (101% -> 96%, isolated to these two registers, round-tripped back). Matches registers.py's HOLD_SYSTEM_CHARGE_SOC_LIMIT. Confirmed unrelated to PV charger end (register 75) -- neither moved when the other was tested. Not writable: untested."],
+  [36, "battery_charger_end_voltage", "Battery charger end voltage", "V",
+    "Register 228. CONFIRMED by differential scan alongside the SOC row above (59.5V -> 59.4V, round-tripped back). Not writable: untested."],
   [37, "pv_charger_end_pct", "PV charger end", "%",
     "Register 75. CONFIRMED by differential scan (101% -> 96%, isolated single-register change, round-tripped back to 101). LXP_REGISTERS.txt names this same address FORCED_CHG_SOC_LIMIT -- different label, same naming-drift pattern seen elsewhere on this page, not a conflict. A second candidate (register 227) read the same value at the time but did NOT move when this one changed -- ruled out. Not writable: untested."],
   [2, "pv_input_mode", "PV input mode", "",
