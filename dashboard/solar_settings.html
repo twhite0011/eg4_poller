@@ -90,7 +90,6 @@ button.danger{border-color:var(--warn);color:var(--warn)}
 .setting input.dirty{border-color:var(--pv);color:var(--pv)}
 .setting .cur{font-family:var(--mono);font-size:11px;color:var(--muted);
   min-width:64px;text-align:right}
-.ro{opacity:.5}
 .ro .name::after{content:" · read-only";font-family:var(--mono);font-size:9.5px;
   letter-spacing:0;text-transform:none;color:var(--dim)}
 
@@ -289,7 +288,7 @@ const GROUPS = [
     rows: [] },
 
   { num: 25, title: "Generator charge", sub: "Unused unless a generator is wired to the GEN input",
-    rows: [
+    roFirst: true, rows: [
       ["set_gen_start_soc","Start SOC","%",1,90,1,"Manual range 1–90%."],
       ["set_gen_stop_soc","End SOC","%",20,100,1,"Manual range 20–100%."],
     ]},
@@ -310,7 +309,7 @@ const GROUPS = [
     rows: [] },
 
   { num: 32, title: "AC couple", sub: "Only relevant with an AC-coupled PV source. CONFIRMED against the LCD, including the setting number itself.",
-    rows: [
+    roFirst: true, rows: [
       ["set_ac_couple_start_soc","Start SOC","%",0,101,1,
        "Manual allows 0–101; 99/100 is the recommended value for frequency-shift AC coupling."],
       ["set_ac_couple_end_soc","End SOC","%",0,101,1,
@@ -327,9 +326,6 @@ const GROUPS = [
     rows: [] },
 
   { num: 37, title: "PV charger end", sub: "Read-only here -- see the row below for why.",
-    rows: [] },
-
-  { num: "cand", title: "Unverified candidates", sub: "Addresses NOT yet confirmed against this LCD -- read-only until they are. Change the matching setting on the panel and watch whether the value below tracks it; if it doesn't, the address is wrong.",
     rows: [] },
 ];
 
@@ -403,26 +399,6 @@ const READONLY = [
     "CONFIRMED by differential scan -- Lead-Acid mode's manual capacity entry (no live BMS there), typed 300 and it read back exactly 300, persisting after switching back to Li-ion. Whether this does anything while battery_type=lithium (which normally uses live BMS telemetry instead) is untested -- read-only until that's understood."],
   [7, "manual_battery_capacity_ah_alt", "Manual capacity (register 204)", "Ah",
     "Same confirmed value as register 147 above, at a different address -- why there are two is not yet understood. Read-only for the same reason."],
-
-  ["cand", "cand_battery_ov_threshold", "Battery OV threshold", "V",
-    "UNVERIFIED (register 108). LOWER confidence -- same CSV-only caveat as battery type above."],
-  ["cand", "cand_equalization_voltage", "Equalization voltage", "V",
-    "UNVERIFIED (register 109). LOWER confidence -- same caveat. LiFePO4 rarely uses equalization, so this may not be meaningful even if the address is right."],
-  ["cand", "cand_max_pv_charge_current", "Max PV-only charge current", "A",
-    "UNVERIFIED (register 114). LOWER confidence -- same caveat."],
-  ["cand", "cand_ac_grid_charge_enabled", "AC/grid charge enabled (0/1)", "",
-    "UNVERIFIED (register 119). LOWER confidence -- same caveat. A separate source (LXP_REGISTERS.txt) instead describes register 119 as a grid CT calibration offset for zero import/export, not a charge-enable flag -- the two guesses conflict, neither is confirmed."],
-
-  ["cand", "cand_ac_charge_enable_raw", "AC charge enable/disable (0/1)", "",
-    "UNVERIFIED (register 21 bit 7). LOWER priority now -- the full ac_charge_mode scan (see 'AC charge based on' above) found the actual enable/disable mechanism already lives inside register 120 itself (code 0 = disabled), so this bit may be redundant or unrelated. Still backed by two independent sources, just no longer the urgent lead it was."],
-  ["cand", "cand_start_discharge_power_w", "Start-discharge import power", "W",
-    "UNVERIFIED (register 116). MEDIUM confidence -- two independent sources (registers.py's HOLD_P_TO_USER_START_DISCHG and LXP_REGISTERS.txt's P_TO_USER_START_DISCHG) agree on address and rough meaning: the import-power threshold that triggers battery discharge."],
-  ["cand", "cand_equalization_voltage_2", "Equalization voltage (register 149)", "V",
-    "UNVERIFIED (register 149). MEDIUM confidence -- LXP_REGISTERS.txt places this as part of a coherent voltage/period/time trio (149/150/151), which reads as more credible than the isolated cand_equalization_voltage guess at register 109 above. LiFePO4 rarely uses equalization, so this may not be meaningful even if the address is right."],
-  ["cand", "cand_equalization_period", "Equalization period", "",
-    "UNVERIFIED (register 150). See register 149 above -- same trio, same caveat."],
-  ["cand", "cand_equalization_time", "Equalization time", "",
-    "UNVERIFIED (register 151). See register 149 above -- same trio, same caveat."],
 
   [14, "ac_charge_start_voltage", "Start voltage", "V",
     "Register 158. CONFIRMED -- live raw value (464) matches the LCD's displayed start voltage (46.4 V) exactly. Used when 'AC charge based on' above = voltage or voltage_time. Read-only: confirmed by live-value match, not yet by a write-and-read-back round trip."],
@@ -574,7 +550,7 @@ function build(){
       `<div class="setting ro"><div><div class="name">${n}</div>
         <div class="meta">${k}${u?" · "+u:""}${note?" · "+note:""}</div></div>
        <span class="cur" id="cur_${k}">—</span><span class="st"></span>
-       <input disabled></div>`).join("");
+       <span></span></div>`).join("");
     const clock = g.clock ? `
       <div class="setting">
         <div><div class="name">Inverter clock</div>
