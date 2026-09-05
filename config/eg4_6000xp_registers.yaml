@@ -509,7 +509,7 @@ holding:
   - {addr: 227, key: battery_charger_end_pct,     type: u16, scale: 1,   unit: pct, setting: 36}
   - {addr: 228, key: battery_charger_end_voltage, type: u16, scale: 0.1, unit: V,   setting: 36}
 
-  # --- Max grid input power / "P-GRD" (LCD setting 34) ----------------------
+  # --- Max grid input power / "P-GRD" (LCD setting 35) ----------------------
   # Register 176 -- sits directly before register 177 (MAX_GENERATOR_INPUT_
   # POWER, already confirmed in this file), which is what suggested testing
   # it: a max-grid-power/max-generator-power pair sitting back to back.
@@ -519,7 +519,7 @@ holding:
   # or solar in grid-first mode" -- is plausible given the name and value
   # range, but NOT independently confirmed here; only the register address
   # and units are.
-  - {addr: 176, key: max_grid_input_power_kw, type: u16, scale: 0.1, unit: kW, setting: 34}
+  - {addr: 176, key: max_grid_input_power_kw, type: u16, scale: 0.1, unit: kW, setting: 35}
 
   # --- Protection/safety toggles (LCD settings 27-31) -----------------------
   # Settings 26-31 are a run of simple enable/disable safety and load-
