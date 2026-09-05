@@ -314,6 +314,9 @@ const GROUPS = [
        "Manual allows 0–101; 99/100 is the recommended value for frequency-shift AC coupling."],
     ]},
 
+  { num: 34, title: "BATLOU", sub: "BATLOBU (the nested enable/disable) is a documented dead end -- see the row below.",
+    rows: [] },
+
   { num: 35, title: "Max grid input power (P-GRD)", sub: "Read-only here -- see the row below for why.",
     rows: [] },
 
@@ -369,6 +372,8 @@ const READONLY = [
     "Register 146. CONFIRMED both directions by differential scan: UPS(1) -> APL(0) -> UPS(1), holding registers otherwise identical across the round trip (just the clock ticking). Not a packed/shared register like most other read-only rows here -- it's read-only simply because this page doesn't have an enum/dropdown control yet, not because writing it risks clobbering anything."],
   [5, "buzzer_enabled", "Buzzer enabled", "",
     "Register 110 bit 7. CONFIRMED both directions by differential scan: on=0x81 -> off=0x01 -> on=0x81, holding registers otherwise identical across the round trip (just the clock ticking) -- and audibly confirmed too, the panel's touch-beep stopped and came back with it. Not writable: register 110 has other, unrelated bits not yet mapped on this unit, and writing this one without a read-modify-write over the whole word would risk clobbering them."],
+  [34, "batlou_pct", "BATLOU", "%",
+    "Register 164. CONFIRMED by differential scan (20% -> 15%, isolated single-register change, round-tripped back to 20). Matches LXP_REGISTERS.txt's BATTERY_WARNING_SOC -- naming drift, not a conflict. BATLOBU (the nested enable/disable on the same LCD screen) is a DEAD END: toggled both directions with a full holding-range scan after each -- zero change every time. The full input range was also checked the same way; everything that moved there was ordinary live-telemetry drift, not a real signal. Not writable: untested."],
   [35, "max_grid_input_power_kw", "Max grid input power (P-GRD)", "kW",
     "Register 176. CONFIRMED by differential scan (9.0 kW -> 8.5 kW, isolated single-register change, round-tripped back to 9.0). Sits directly before register 177 (max generator input power, already confirmed), a natural grid/generator pair. The functional description -- max grid draw before falling back to battery/solar in grid-first mode -- is the user's own reading, not independently confirmed here; only the address and units are. Not writable: untested."],
   [36, "battery_charger_end_pct", "Battery charger end SOC", "%",

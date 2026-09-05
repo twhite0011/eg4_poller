@@ -521,6 +521,24 @@ holding:
   # and units are.
   - {addr: 176, key: max_grid_input_power_kw, type: u16, scale: 0.1, unit: kW, setting: 35}
 
+  # --- BATLOU / BATLOBU (LCD setting 34) ------------------------------------
+  # BATLOU: register 164. CONFIRMED by differential scan (20% -> 15%,
+  # isolated single-register change, round-tripped back to 20). Matches
+  # LXP_REGISTERS.txt's BATTERY_WARNING_SOC at this address -- different
+  # label, same naming-drift pattern seen elsewhere in this file.
+  # BATLOBU: DEAD END, documented so it isn't retried blind. An enable/
+  # disable boolean on the same LCD screen. Toggled both directions twice
+  # (off->on->off) with a full differential scan of the ENTIRE holding
+  # range (0-249) after each transition -- zero change, every time. Also
+  # checked the full input range the same way: that showed dozens of
+  # registers moving, but all of it is ordinary live-telemetry noise
+  # (PV/battery voltage, current, power drifting between snapshots, the
+  # same registers that move on their own with no setting touched at all)
+  # -- not a usable signal for finding a static toggle's storage. This
+  # setting's state either isn't exposed over Modbus at all, or lives
+  # somewhere neither the 0-249 holding nor 0-249 input range covers.
+  - {addr: 164, key: batlou_pct, type: u16, scale: 1, unit: pct, setting: 34}
+
   # --- Protection/safety toggles (LCD settings 27-31) -----------------------
   # Settings 26-31 are a run of simple enable/disable safety and load-
   # management functions. Setting 26 (N-G Bond) was NOT tested -- it can't
