@@ -539,6 +539,17 @@ holding:
   # somewhere neither the 0-249 holding nor 0-249 input range covers.
   - {addr: 164, key: batlou_pct, type: u16, scale: 1, unit: pct, setting: 34}
 
+  # --- Max generator input power (LCD setting 18) ---------------------------
+  # Register 177 -- named MAX_GENERATOR_INPUT_POWER by LXP_REGISTERS.txt,
+  # already referenced (unmapped) as the neighbor that led to finding
+  # register 176 above. CONFIRMED by live-value match rather than a toggle:
+  # reads a rock-solid 7370 W (5 consecutive reads, no drift), and the LCD
+  # itself displays exactly 7370 W right now -- the manual's cited default
+  # (7369 W) is off by one, almost certainly a rounding artifact in EG4's
+  # own documentation, not a real discrepancy here. Read-only: no write
+  # tested against this register.
+  - {addr: 177, key: max_generator_input_power_w, type: u16, scale: 1, unit: W, setting: 18}
+
   # --- Protection/safety toggles (LCD settings 27-31) -----------------------
   # Settings 26-31 are a run of simple enable/disable safety and load-
   # management functions. Setting 26 (N-G Bond) was NOT tested -- it can't
