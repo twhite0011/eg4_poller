@@ -486,6 +486,17 @@ holding:
   # wanted; would need a small UI addition, not a read-modify-write concern.
   - {addr: 146, key: ac_voltage_range_raw, type: u16, scale: 1, unit: raw}
 
+  # --- PV charger end (LCD setting 37) --------------------------------------
+  # Register 75 -- a plain scalar. CONFIRMED by differential scan (101% ->
+  # 96%, isolated single-register change, round-tripped back to 101).
+  # LXP_REGISTERS.txt names this same address FORCED_CHG_SOC_LIMIT --
+  # different label, same naming-drift pattern already seen with the
+  # buzzer/eco-mode bits elsewhere in this file, not a conflict. A second
+  # candidate (register 227, registers.py's HOLD_SYSTEM_CHARGE_SOC_LIMIT,
+  # also read 101 at the time) was ruled out -- it did NOT move when this
+  # value changed. Read-only: no write tested against this register yet.
+  - {addr: 75,  key: pv_charger_end_pct, type: u16, scale: 1, unit: pct, setting: 37}
+
   # --- Protection/safety toggles (LCD settings 27-31) -----------------------
   # Settings 26-31 are a run of simple enable/disable safety and load-
   # management functions. Setting 26 (N-G Bond) was NOT tested -- it can't
