@@ -265,6 +265,7 @@ class InverterDevice:
         self.gen_boost_enabled_map = {int(k): v for k, v in regmap.get("gen_boost_enabled_map", {}).items()}
         self.smart_load_enabled_map = {int(k): v for k, v in regmap.get("smart_load_enabled_map", {}).items()}
         self.smart_load_grid_on_range_enabled_map = {int(k): v for k, v in regmap.get("smart_load_grid_on_range_enabled_map", {}).items()}
+        self.pv_input_mode_map = {int(k): v for k, v in regmap.get("pv_input_mode_map", {}).items()}
 
         # Catch an address defined twice in the same space. Sharing an
         # address is legitimate ONLY for packed sub-fields, which are
@@ -432,6 +433,8 @@ class InverterDevice:
         values["smart_load_enabled"] = self.smart_load_enabled_map.get(sl_raw) if sl_raw is not None else None
         slgor_raw = values.get("smart_load_grid_on_range_enabled_raw")
         values["smart_load_grid_on_range_enabled"] = self.smart_load_grid_on_range_enabled_map.get(slgor_raw) if slgor_raw is not None else None
+        pvim_raw = values.get("pv_input_mode_raw")
+        values["pv_input_mode"] = self.pv_input_mode_map.get(pvim_raw) if pvim_raw is not None else None
 
         # fault_code/warning_code (registers 60/62) are 32-bit bitmasks, not
         # single enum values -- same shape as app/eg4ll.py's battery

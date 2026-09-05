@@ -159,6 +159,21 @@ holding:
   - {addr: 13,  key: clk_hour_day,    type: u16, scale: 1, unit: raw, setting: 1}
   - {addr: 14,  key: clk_sec_min,     type: u16, scale: 1, unit: raw, setting: 1}
 
+  # --- PV input mode (LCD setting 2) ---------------------------------------
+  # Register 20 -- a plain scalar, not packed. Both other sources agree on
+  # this address (LXP_REGISTERS.txt: PV_INPUT_MODE; registers.py:
+  # HOLD_PV_INPUT_MODE), though neither documents the value scheme. This
+  # unit's LCD scrolls through three options, labeled cryptically (S/P/DC,
+  # not spelled out anywhere in the manual) -- CONFIRMED all three raw
+  # values directly, one at a time: DC=0, P=3, S=4 (not a simple sequential
+  # 0/1/2 enum -- values 1 and 2 are unaccounted for, possibly reserved or
+  # used by other models in this product line). Round-tripped back to the
+  # starting value (4, "S"). Read-only: no write has been tested against
+  # this register, and the abbreviations' exact meaning (Series/Parallel/
+  # DC-coupled, or something else) isn't confirmed either -- only the raw
+  # value <-> LCD-label correspondence is.
+  - {addr: 20,  key: pv_input_mode_raw, type: u16, scale: 1, unit: raw, setting: 2}
+
   # Charge current limit. FOUND AT 101, not 67 -- register 67 read 0 while
   # the LCD showed a real value, and a differential scan located the right
   # one. Units are AMPS, not percent, which the old key name got wrong too.
@@ -698,6 +713,14 @@ smart_load_grid_on_range_enabled_map:
 rsd_enabled_map:
   0: true
   1: false
+# pv_input_mode_raw (register 20): CONFIRMED all three, DC=0, P=3, S=4 --
+# the abbreviations' full meaning isn't confirmed, just the raw<->label
+# correspondence, so the decoded values are the LCD's own short labels
+# rather than a guessed-at expansion.
+pv_input_mode_map:
+  0: DC
+  3: P
+  4: S
 
 # fault_code/warning_code (registers 60/62, 32-bit bitmasks): bit index N =
 # code ENNN (fault) or WNNN (warning) in the EG4 6000XP manual's own
