@@ -1158,15 +1158,55 @@ class Runner:
             except asyncio.TimeoutError:
                 pass
 
+    async def _charge_plan_usage_ah(self, cfg: dict, kind: str, today: date, zone: ZoneInfo,
+                                     holidays: set[date], use_actual: bool, remaining_ah: float) -> tuple[float, str | None]:
+        """usage_ah + which day it came from, for ONE day-kind. `use_actual`
+        is only meaningful when `kind` is today's own actual kind and we're
+        past recompute_at -- there is no "actual today" for the OTHER kind,
+        since today isn't that kind, so it always falls back to the
+        historical estimate regardless of `use_actual`."""
+        uw = cfg.get("usage_window") or ["06:00", "10:00"]
+        u_start, u_end = charge_planner.parse_hhmm(uw[0]), charge_planner.parse_hhmm(uw[1])
+        ic = self.influx_cfg
+        if not ic.get("token"):
+            return 0.0, None
+        try:
+            if use_actual and kind == automation.day_kind(today, holidays):
+                ah_start = await influx_query.value_near(
+                    self._http, ic["url"], ic["token"], ic["org"], ic["bucket"],
+                    "bank", {"role": "bank"}, "remaining_ah",
+                    datetime.combine(today, u_start, zone))
+                if ah_start is not None:
+                    return max(0.0, ah_start - remaining_ah), str(today)
+                return 0.0, None
+            src_day = charge_planner.previous_day_of_kind(today, kind, holidays)
+            if src_day is None:
+                return 0.0, None
+            ah_start = await influx_query.value_near(
+                self._http, ic["url"], ic["token"], ic["org"], ic["bucket"],
+                "bank", {"role": "bank"}, "remaining_ah", datetime.combine(src_day, u_start, zone))
+            ah_end = await influx_query.value_near(
+                self._http, ic["url"], ic["token"], ic["org"], ic["bucket"],
+                "bank", {"role": "bank"}, "remaining_ah", datetime.combine(src_day, u_end, zone))
+            if ah_start is not None and ah_end is not None:
+                return max(0.0, ah_start - ah_end), str(src_day)
+        except Exception as e:
+            LOG.warning("charge_plan: usage lookup failed for %s, treating as 0: %s", kind, e)
+        return 0.0, None
+
     async def _run_charge_plan(self, mqtt, cfg: dict, slot: str, today: date,
                                 zone: ZoneInfo, holidays: set[date], from_t, write: bool) -> None:
-        """One planner computation -- gather live + historical + forecast
-        inputs, call charge_planner.compute() (pure), publish the full
-        breakdown, and (only if `write`) actually apply it. `from_t` is the
+        """One planner tick -- computes the FULL breakdown for BOTH day
+        kinds (weekday and weekend_or_holiday), not just today's, so the
+        Config page's preview can show "what would this look like on a
+        weekday" and "on a weekend" side by side rather than only
+        whichever one today happens to be. Only today's own kind's
+        breakdown is ever actually applied to hardware. `from_t` is the
         clock time this run is FROM: 00:00 for the midnight slot (every
         off-peak window counts in full), charge_plan.recompute_at for the
         recompute slot (only the portion of today's windows at/after that
-        time counts, for both hours and forecast solar).
+        time counts, for both hours and forecast solar) -- the same for
+        both kinds, since it's a function of clock time, not day type.
 
         A preview run (write=False) reuses the last hourly forecast
         (self._last_forecast) rather than hitting Open-Meteo itself --
@@ -1186,50 +1226,9 @@ class Runner:
         remaining_ah = bank["fields"]["remaining_ah"]
         nominal_ah = bank["fields"]["nominal_ah"]
 
-        windows_today = charge_planner.windows_for_day(cfg.get("windows") or {}, today, holidays)
-        hours_remaining = charge_planner.hours_remaining_from(windows_today, from_t)
-
-        uw = cfg.get("usage_window") or ["06:00", "10:00"]
-        u_start, u_end = charge_planner.parse_hhmm(uw[0]), charge_planner.parse_hhmm(uw[1])
-
-        usage_ah, usage_source = 0.0, None
-        try:
-            ic = self.influx_cfg
-            if ic.get("token"):
-                if slot == "midnight":
-                    # Estimate: the same gap on the most recent comparable
-                    # day (same weekday-vs-weekend kind as today).
-                    src_day = charge_planner.previous_matching_day(today, holidays)
-                    if src_day is not None:
-                        ah_start = await influx_query.value_near(
-                            self._http, ic["url"], ic["token"], ic["org"], ic["bucket"],
-                            "bank", {"role": "bank"}, "remaining_ah",
-                            datetime.combine(src_day, u_start, zone))
-                        ah_end = await influx_query.value_near(
-                            self._http, ic["url"], ic["token"], ic["org"], ic["bucket"],
-                            "bank", {"role": "bank"}, "remaining_ah",
-                            datetime.combine(src_day, u_end, zone))
-                        if ah_start is not None and ah_end is not None:
-                            usage_ah = max(0.0, ah_start - ah_end)
-                            usage_source = str(src_day)
-                else:
-                    # Recompute: the ACTUAL draw so far today -- u_start's
-                    # historical value vs the live current one, no estimate
-                    # needed any more.
-                    ah_start = await influx_query.value_near(
-                        self._http, ic["url"], ic["token"], ic["org"], ic["bucket"],
-                        "bank", {"role": "bank"}, "remaining_ah",
-                        datetime.combine(today, u_start, zone))
-                    if ah_start is not None:
-                        usage_ah = max(0.0, ah_start - remaining_ah)
-                        usage_source = str(today)
-        except Exception as e:
-            LOG.warning("charge_plan: usage lookup failed, treating as 0: %s", e)
-
-        solar_kwh = 0.0
+        fresult = None
         try:
             lat, lon = self.site_cfg.get("lat"), self.site_cfg.get("lon")
-            fresult = None
             if write and lat is not None and lon is not None:
                 tz_name = self.site_cfg.get("tz") or "UTC"
                 raw = await forecast.fetch_raw(self._http, lat, lon, tz_name)
@@ -1237,33 +1236,45 @@ class Runner:
                 self._last_forecast = fresult   # keep the preview's cache fresh too
             elif not write:
                 fresult = self._last_forecast
-            if fresult:
-                solar_kwh = charge_planner.solar_kwh_for_windows(
-                    fresult["series"], today, windows_today, from_t, zone)
         except Exception as e:
             LOG.warning("charge_plan: forecast fetch failed, treating solar as 0: %s", e)
 
-        breakdown = charge_planner.compute(
-            remaining_ah=remaining_ah, nominal_ah=nominal_ah, usage_ah=usage_ah,
-            solar_kwh=solar_kwh, nominal_voltage_v=cfg.get("nominal_voltage_v") or 51.2,
-            hours_remaining=hours_remaining,
-            min_a=cfg.get("min_a", 0), max_a=cfg.get("max_a", 45),
-        )
+        today_kind = automation.day_kind(today, holidays)
+        by_kind = {}
+        for kind in ("weekday", "weekend_or_holiday"):
+            windows_k = charge_planner.windows_for_kind(cfg.get("windows") or {}, kind)
+            hours_remaining = charge_planner.hours_remaining_from(windows_k, from_t)
+            usage_ah, usage_source = await self._charge_plan_usage_ah(
+                cfg, kind, today, zone, holidays, use_actual=(slot == "recompute"), remaining_ah=remaining_ah)
+            solar_kwh = 0.0
+            if fresult:
+                solar_kwh = charge_planner.solar_kwh_for_windows(
+                    fresult["series"], today, windows_k, from_t, zone)
+            breakdown = charge_planner.compute(
+                remaining_ah=remaining_ah, nominal_ah=nominal_ah, usage_ah=usage_ah,
+                solar_kwh=solar_kwh, nominal_voltage_v=cfg.get("nominal_voltage_v") or 51.2,
+                hours_remaining=hours_remaining,
+                min_a=cfg.get("min_a", 0), max_a=cfg.get("max_a", 45),
+            )
+            by_kind[kind] = dict(breakdown, usage_source_date=usage_source,
+                                  usage_is_actual=(slot == "recompute" and kind == today_kind))
 
         result: dict = {}
         ok = None
+        applied = by_kind[today_kind]
         if write:
-            result = await dev.write_holding(cfg["key"], breakdown["applied_a"])
+            result = await dev.write_holding(cfg["key"], applied["applied_a"])
             ok = bool(result.get("ok"))
-            LOG.warning("charge_plan %s: %s -> %s A (%s)", slot, cfg["key"], breakdown["applied_a"],
+            LOG.warning("charge_plan %s: %s -> %s A (%s)", slot, cfg["key"], applied["applied_a"],
                         "ok" if ok else result.get("error"))
 
-        payload = dict(
-            breakdown, slot=slot, mode=("applied" if write else "preview"),
-            date=str(today), day_kind=automation.day_kind(today, holidays),
-            usage_source_date=usage_source, write_ok=ok, write_error=result.get("error"),
-            device=dev.name, key=cfg["key"], ts=round(time.time(), 3),
-        )
+        payload = {
+            "by_kind": by_kind, "today_kind": today_kind,
+            "slot": slot, "mode": ("applied" if write else "preview"),
+            "date": str(today), "applied_a": applied["applied_a"],
+            "write_ok": ok, "write_error": result.get("error"),
+            "device": dev.name, "key": cfg["key"], "ts": round(time.time(), 3),
+        }
         try:
             await mqtt.publish(f"{self.base_topic}/derived/charge_plan",
                                 json.dumps(payload, separators=(",", ":")), qos=0, retain=True)
@@ -1274,10 +1285,11 @@ class Runner:
             # day runs -- writing every 60s preview tick would flood
             # Influx with a mostly-redundant series (bank Ah barely moves
             # minute to minute, and the forecast it reuses hasn't changed
-            # either).
+            # either). Only today's own kind is meaningful history; the
+            # hypothetical other kind isn't what actually happened.
             await self._write_influx([{"measurement": "charge_plan",
-                                        "tags": {"role": "charge_plan", "slot": slot},
-                                        "fields": {k: v for k, v in payload.items() if k not in ("slot",)},
+                                        "tags": {"role": "charge_plan", "slot": slot, "kind": today_kind},
+                                        "fields": {k: v for k, v in applied.items() if k != "usage_source_date"},
                                         "timestamp": payload["ts"]}])
 
 

@@ -458,29 +458,54 @@ function log(msg, cls=""){
 // result can be sanity-checked the same way this page insists a register
 // decode be sanity-checked, rather than just trusted because it appeared
 // in a text box. See energy/derived/charge_plan (retained).
+// One kind's breakdown (b = by_kind.weekday or by_kind.weekend_or_holiday).
+// isToday marks whichever one actually governs right now -- the other is a
+// pure hypothetical (still computed from the SAME live bank/forecast, just
+// against that kind's own windows and its own historical usage estimate).
+function chargePlanKindBlock(b, kind, isToday, cp){
+  if (!b) return `<div class="calc"><div style="color:var(--muted)">no windows configured for ${kind.replace(/_/g," ")}</div></div>`;
+  const usageNote = b.usage_source_date
+    ? `(${b.usage_is_actual ? "actual so far today" : "estimate, from " + b.usage_source_date})`
+    : "(no history yet -- treated as 0)";
+  let write = `<span style="color:var(--muted)">not applied here -- ${isToday ? "would be" : "hypothetical, not today"}</span>`;
+  if (isToday){
+    write = cp.mode !== "applied"
+      ? `<span style="color:var(--muted)">preview only -- not written (enable charge_plan to apply)</span>`
+      : cp.write_ok
+        ? `<span class="ok">wrote ${cp.applied_a} A</span>`
+        : `<span class="warn">write FAILED: ${cp.write_error || "unknown error"}</span>`;
+  }
+  return `
+    <div class="calc">
+      <div>Bank: ${b.remaining_ah} / ${b.nominal_ah} Ah &rarr; deficit ${b.deficit_ah} Ah</div>
+      <div>+ usage: ${b.usage_ah} Ah ${usageNote}</div>
+      <div>&minus; solar forecast: ${b.solar_ah} Ah (${b.solar_kwh} kWh &divide; ${b.nominal_voltage_v} V nominal)</div>
+      <div>= needed ${b.needed_ah} Ah &divide; ${b.hours_remaining} h remaining = ${b.raw_a} A</div>
+      <div>clamped to [${b.min_a}, ${b.max_a}] A &rarr; <b>${b.applied_a} A</b></div>
+      <div style="margin-top:4px">${write}</div>
+    </div>`;
+}
+
 function renderChargePlan(cp){
   const host = $("chargePlanBody");
-  if (!cp){ host.textContent = "no data yet"; return; }
+  if (!cp || !cp.by_kind){ host.textContent = "no data yet"; return; }
   const when = cp.ts ? new Date(cp.ts*1000).toLocaleString() : "?";
-  // mode "preview" ticks every ~60s regardless of charge_plan.enabled --
-  // write_ok is null there, not false, since nothing was attempted.
-  // "applied" only happens once per slot per day, and only when enabled.
-  const write = cp.mode !== "applied"
-    ? `<span style="color:var(--muted)">preview only -- not written (enable charge_plan to apply)</span>`
-    : cp.write_ok
-      ? `<span class="ok">wrote ${cp.applied_a} A</span>`
-      : `<span class="warn">write FAILED: ${cp.write_error || "unknown error"}</span>`;
   host.innerHTML = `
     <div style="margin-bottom:8px">
-      <b>${cp.slot === "midnight" ? "Midnight (estimated)" : "Recompute (actual)"}</b>
-      ${cp.mode === "applied" ? "applied" : "previewed"} ${when} -- ${cp.date} (${(cp.day_kind||"").replace(/_/g," ")})
+      <b>${cp.slot === "midnight" ? "Midnight phase (estimated)" : "Recompute phase (actual)"}</b>
+      ${cp.mode === "applied" ? "applied" : "previewed"} ${when} -- today is ${cp.date}, a ${(cp.today_kind||"").replace(/_/g," ")}
     </div>
-    <div class="calc">
-      <div>Bank: ${cp.remaining_ah} / ${cp.nominal_ah} Ah &rarr; deficit ${cp.deficit_ah} Ah</div>
-      <div>+ usage estimate: ${cp.usage_ah} Ah ${cp.usage_source_date ? `(from ${cp.usage_source_date})` : "(no history yet -- treated as 0)"}</div>
-      <div>&minus; solar forecast: ${cp.solar_ah} Ah (${cp.solar_kwh} kWh &divide; ${cp.nominal_voltage_v} V nominal)</div>
-      <div>= needed ${cp.needed_ah} Ah &divide; ${cp.hours_remaining} h remaining = ${cp.raw_a} A</div>
-      <div>clamped to [${cp.min_a}, ${cp.max_a}] A &rarr; ${write}</div>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:14px">
+      <div>
+        <div style="font-family:var(--mono);font-size:10.5px;color:var(--dim);margin-bottom:4px">
+          WEEKDAY ${cp.today_kind==="weekday" ? "&larr; today" : ""}</div>
+        ${chargePlanKindBlock(cp.by_kind.weekday, "weekday", cp.today_kind==="weekday", cp)}
+      </div>
+      <div>
+        <div style="font-family:var(--mono);font-size:10.5px;color:var(--dim);margin-bottom:4px">
+          WEEKEND / HOLIDAY ${cp.today_kind==="weekend_or_holiday" ? "&larr; today" : ""}</div>
+        ${chargePlanKindBlock(cp.by_kind.weekend_or_holiday, "weekend_or_holiday", cp.today_kind==="weekend_or_holiday", cp)}
+      </div>
     </div>`;
 }
 

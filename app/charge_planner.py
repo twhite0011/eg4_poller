@@ -39,12 +39,17 @@ def parse_hhmm(s: str) -> dtime:
     return dtime(int(hh), int(mm))
 
 
-def windows_for_day(windows_cfg: dict, today: date, holidays: set[date]) -> list[tuple[dtime, dtime]]:
+def windows_for_kind(windows_cfg: dict, kind: str) -> list[tuple[dtime, dtime]]:
     """windows_cfg is charge_plan.windows from config.yaml: {"weekday": [[start,end],...],
-    "weekend_or_holiday": [[start,end],...]}. Returns today's list as parsed
-    time objects, or [] if that day-kind has no entry (nothing scheduled)."""
-    raw = windows_cfg.get(day_kind(today, holidays)) or []
+    "weekend_or_holiday": [[start,end],...]}. Returns that kind's list as
+    parsed time objects, or [] if it has no entry (nothing scheduled)."""
+    raw = windows_cfg.get(kind) or []
     return [(parse_hhmm(s), parse_hhmm(e)) for s, e in raw]
+
+
+def windows_for_day(windows_cfg: dict, today: date, holidays: set[date]) -> list[tuple[dtime, dtime]]:
+    """windows_for_kind() for today's own kind."""
+    return windows_for_kind(windows_cfg, day_kind(today, holidays))
 
 
 def hours_remaining_from(windows_today: list[tuple[dtime, dtime]], from_t: dtime) -> float:
@@ -63,20 +68,26 @@ def hours_remaining_from(windows_today: list[tuple[dtime, dtime]], from_t: dtime
     return total
 
 
-def previous_matching_day(today: date, holidays: set[date], max_lookback: int = 14) -> date | None:
-    """The most recent day before `today` that's the same kind (weekday vs
-    weekend_or_holiday) -- so a Monday's estimate is compared against the
-    last weekday (Friday, typically), not literally "yesterday" (Sunday,
-    a different kind of day entirely). None if nothing matches within
-    max_lookback days, which should only happen if holidays is badly
-    misconfigured (e.g. every day marked a holiday)."""
-    kind = day_kind(today, holidays)
+def previous_day_of_kind(today: date, kind: str, holidays: set[date], max_lookback: int = 14) -> date | None:
+    """The most recent day before `today` that's the given kind (weekday or
+    weekend_or_holiday) -- explicit `kind` rather than "same as today", so
+    a config-page preview can ask "what would a weekday estimate look like"
+    even on a weekend, and vice versa. None if nothing matches within
+    max_lookback days (only likely if holidays is badly misconfigured,
+    e.g. every day marked a holiday)."""
     d = today
     for _ in range(max_lookback):
         d = d - timedelta(days=1)
         if day_kind(d, holidays) == kind:
             return d
     return None
+
+
+def previous_matching_day(today: date, holidays: set[date], max_lookback: int = 14) -> date | None:
+    """previous_day_of_kind(), using today's OWN kind -- a Monday's
+    estimate compared against the last weekday (Friday, typically), not
+    literally "yesterday" (Sunday, a different kind of day entirely)."""
+    return previous_day_of_kind(today, day_kind(today, holidays), holidays, max_lookback)
 
 
 def solar_kwh_for_windows(series: list[dict], today: date, windows_today: list[tuple[dtime, dtime]],

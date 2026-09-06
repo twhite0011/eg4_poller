@@ -102,6 +102,15 @@ input::placeholder{color:var(--dim);font-style:italic}
 .rule label{margin-bottom:2px}
 .cur{font-family:var(--mono);font-size:11px;color:var(--dim);margin-top:4px}
 .cur.live{color:var(--pv)}
+.calc{font-family:var(--mono);font-size:12.5px;background:var(--bg);
+  border:1px solid var(--rule);border-radius:2px;padding:11px}
+.calc div{padding:2px 0}
+.calc .warn{color:var(--warn)}
+.calc .ok{color:var(--ok)}
+.daytype{border:1px solid var(--rule);border-radius:3px;padding:12px;margin-bottom:12px}
+.daytype:last-child{margin-bottom:0}
+.daytype h3{margin:0 0 8px;font-family:var(--cond);letter-spacing:.1em;
+  text-transform:uppercase;font-size:12px;color:var(--pv)}
 /* Two 2-digit boxes with a fixed colon between them -- same pattern as
    solar_settings.html's time fields, and for the same reason: a single
    HH:MM text field means retyping the whole thing to change just the hour,
@@ -199,19 +208,27 @@ input::placeholder{color:var(--dim);font-style:italic}
     <div class="field"><label>Protected-usage window end</label><div id="cpUsageEnd"></div></div>
     <div class="field"><label>Recompute at</label><div id="cpRecomputeAt"></div></div>
   </div>
-  <div class="sub" style="margin:2px 0 6px">Weekday off-peak windows -- leave Window 2 blank if only one applies</div>
-  <div class="grid" style="margin-bottom:10px">
-    <div class="field"><label>Window 1 start</label><div id="cpWdStart0"></div></div>
-    <div class="field"><label>Window 1 end</label><div id="cpWdEnd0"></div></div>
-    <div class="field"><label>Window 2 start</label><div id="cpWdStart1"></div></div>
-    <div class="field"><label>Window 2 end</label><div id="cpWdEnd1"></div></div>
+  <div class="daytype">
+    <h3>Weekday</h3>
+    <div class="sub" style="margin:0 0 8px">Off-peak windows -- leave Window 2 blank if only one applies</div>
+    <div class="grid" style="margin-bottom:10px">
+      <div class="field"><label>Window 1 start</label><div id="cpWdStart0"></div></div>
+      <div class="field"><label>Window 1 end</label><div id="cpWdEnd0"></div></div>
+      <div class="field"><label>Window 2 start</label><div id="cpWdStart1"></div></div>
+      <div class="field"><label>Window 2 end</label><div id="cpWdEnd1"></div></div>
+    </div>
+    <div id="cpCalcWeekday"></div>
   </div>
-  <div class="sub" style="margin:2px 0 6px">Weekend/holiday off-peak windows</div>
-  <div class="grid">
-    <div class="field"><label>Window 1 start</label><div id="cpWeStart0"></div></div>
-    <div class="field"><label>Window 1 end</label><div id="cpWeEnd0"></div></div>
-    <div class="field"><label>Window 2 start</label><div id="cpWeStart1"></div></div>
-    <div class="field"><label>Window 2 end</label><div id="cpWeEnd1"></div></div>
+  <div class="daytype">
+    <h3>Weekend / Holiday</h3>
+    <div class="sub" style="margin:0 0 8px">Off-peak windows -- leave Window 2 blank if only one applies</div>
+    <div class="grid" style="margin-bottom:10px">
+      <div class="field"><label>Window 1 start</label><div id="cpWeStart0"></div></div>
+      <div class="field"><label>Window 1 end</label><div id="cpWeEnd0"></div></div>
+      <div class="field"><label>Window 2 start</label><div id="cpWeStart1"></div></div>
+      <div class="field"><label>Window 2 end</label><div id="cpWeEnd1"></div></div>
+    </div>
+    <div id="cpCalcWeekend"></div>
   </div>
 </div>
 
@@ -517,6 +534,7 @@ function render(){
     || '<div style="font-family:var(--mono);font-size:11px;color:var(--dim)">no automations configured</div>';
 
   renderChargePlan();
+  renderChargePlanBreakdown();
   wireDeviceInputs();
   wireAutomationInputs();
   wireChargePlanInputs();
@@ -660,6 +678,45 @@ function renderChargePlanCurrent(){
     ? `${chargePlan.applied_a} A (${chargePlan.mode === "applied" ? "applied" : "preview"})` : "--";
   el.textContent = `current: ${cur} · calculated: ${calc}`;
   el.className = (chargePlan || (vals && cp.key in (vals||{}))) ? "cur live" : "cur";
+}
+
+// Full step-by-step breakdown for one day-kind, same layout as
+// solar_settings.html's chargePlanKindBlock -- every number that goes into
+// the result, not just the result, so editing min/max/voltage/windows
+// above shows its effect here without a trip to the Settings page.
+function chargePlanCalcHtml(b, isToday, cp){
+  if (!b) return `<div class="calc" style="color:var(--muted)">no data yet</div>`;
+  const usageNote = b.usage_source_date
+    ? `(${b.usage_is_actual ? "actual so far today" : "estimate, from " + b.usage_source_date})`
+    : "(no history yet -- treated as 0)";
+  let write = `<span style="color:var(--muted)">hypothetical -- not today</span>`;
+  if (isToday){
+    write = cp.mode !== "applied"
+      ? `<span style="color:var(--muted)">preview only -- not written</span>`
+      : cp.write_ok
+        ? `<span class="ok">wrote ${cp.applied_a} A</span>`
+        : `<span class="warn">write FAILED: ${cp.write_error || "unknown error"}</span>`;
+  }
+  return `
+    <div class="calc">
+      <div>Bank: ${b.remaining_ah} / ${b.nominal_ah} Ah &rarr; deficit ${b.deficit_ah} Ah</div>
+      <div>+ usage: ${b.usage_ah} Ah ${usageNote}</div>
+      <div>&minus; solar forecast: ${b.solar_ah} Ah (${b.solar_kwh} kWh &divide; ${b.nominal_voltage_v} V nominal)</div>
+      <div>= needed ${b.needed_ah} Ah &divide; ${b.hours_remaining} h remaining = ${b.raw_a} A</div>
+      <div>clamped to [${b.min_a}, ${b.max_a}] A &rarr; <b>${b.applied_a} A</b></div>
+      <div style="margin-top:4px">${write}</div>
+    </div>`;
+}
+
+function renderChargePlanBreakdown(){
+  const wd = $("cpCalcWeekday"), we = $("cpCalcWeekend");
+  if (!wd || !we) return;
+  if (!chargePlan || !chargePlan.by_kind){
+    wd.innerHTML = we.innerHTML = `<div class="calc" style="color:var(--muted)">no data yet</div>`;
+    return;
+  }
+  wd.innerHTML = chargePlanCalcHtml(chargePlan.by_kind.weekday, chargePlan.today_kind==="weekday", chargePlan);
+  we.innerHTML = chargePlanCalcHtml(chargePlan.by_kind.weekend_or_holiday, chargePlan.today_kind==="weekend_or_holiday", chargePlan);
 }
 
 function wireDeviceInputs(){
@@ -877,7 +934,7 @@ function connectMqtt(){
       catch (e) { /* malformed payload -- keep the last good values */ }
     }
     if (topic === "energy/derived/charge_plan"){
-      try { chargePlan = JSON.parse(buf.toString()); }
+      try { chargePlan = JSON.parse(buf.toString()); renderChargePlanBreakdown(); }
       catch (e) { /* malformed payload -- keep the last good one */ }
     }
   });
