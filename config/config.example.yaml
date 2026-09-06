@@ -102,13 +102,14 @@ charge_plan: {}   # see app/charge_planner.py -- schema reference below
 # ONE section, not a list like automations above -- there's only one bank
 # and one grid-charge-current register to drive. Computes and writes `key`
 # (must be a `writable: true` register, min/max still enforced from the
-# register map same as any other write) twice a day: once at midnight
-# (usage_ah is an ESTIMATE, the same weekday/weekend gap measured on the
-# most recent comparable day) and again at recompute_at (usage_ah becomes
+# register map same as any other write) at midnight (usage_ah is an
+# ESTIMATE, the same weekday/weekend gap measured on the most recent
+# comparable day) and again at each of recompute_times (usage_ah becomes
 # the ACTUAL Ah drawn so far today, and the solar forecast is re-fetched
-# fresh rather than reusing the last hourly cache) -- see the module
-# docstring for the exact formula. Runs server-side, same validated write
-# path (and same arm-lock bypass, for the same reason) as automations.
+# fresh rather than reusing the last hourly cache each time) -- see the
+# module docstring for the exact formula. Runs server-side, same validated
+# write path (and same arm-lock bypass, for the same reason) as
+# automations.
 #
 # charge_plan:
 #   enabled: true
@@ -124,4 +125,9 @@ charge_plan: {}   # see app/charge_planner.py -- schema reference below
 #     weekday: [["00:00","06:00"], ["10:00","14:00"]]
 #     weekend_or_holiday: [["00:00","14:00"]]
 #   usage_window: ["06:00", "10:00"]   # the protected/measured morning gap
-#   recompute_at: "10:00"              # must be >= usage_window's end
+#   recompute_times: ["10:00", "11:00", "12:00", "13:00"]
+#     # each >= usage_window's end -- re-evaluates hourly through the
+#     # off-peak window rather than locking in whatever the first recompute
+#     # produced, in case that one over- or under-estimated. A single
+#     # string ("10:00") is also accepted for a config written before this
+#     # became a list.

@@ -15,15 +15,17 @@ The formula (worked out by hand first, this just automates it):
                                                      off-peak grid hours
                                                      still ahead today)
 
-Run twice a day by app/poller.py's Runner (see _charge_plan_loop there):
-once at midnight, with an ESTIMATED usage_ah (the same weekday/weekend gap
-from the most recent comparable day, via app/influx_query.py) and a same-day
-forecast; once again at whatever `recompute_at` is configured (10:00 in the
-worked example), with usage_ah replaced by the ACTUAL Ah drawn so far today
-(now measurable) and a freshly-fetched forecast for just the remaining
-window. Everything here is a pure function -- no I/O, no clock reads --
-so the arithmetic can be tested and reasoned about on its own; poller.py's
-job is only to gather the inputs and call compute().
+Run by app/poller.py's Runner (see _charge_plan_loop there): once at
+midnight, with an ESTIMATED usage_ah (the same weekday/weekend gap from
+the most recent comparable day, via app/influx_query.py) and a same-day
+forecast; then again at each of `recompute_times` (10:00/11:00/12:00/13:00
+in the worked example), with usage_ah replaced by the ACTUAL Ah drawn so
+far today (now measurable) and a freshly-fetched forecast for just the
+remaining window each time -- so an early over/under-estimate corrects
+itself through the window rather than locking in whatever the first
+recompute produced. Everything here is a pure function -- no I/O, no
+clock reads -- so the arithmetic can be tested and reasoned about on its
+own; poller.py's job is only to gather the inputs and call compute().
 """
 
 from __future__ import annotations
@@ -57,9 +59,9 @@ def hours_remaining_from(windows_today: list[tuple[dtime, dtime]], from_t: dtime
     """Total hours across `windows_today` that fall at/after `from_t`. A
     window entirely before from_t contributes 0; one straddling it
     contributes only its remaining portion (this is what makes the same
-    windows config serve both the midnight run, where every window counts
-    in full, and the recompute run, where only windows at/after
-    recompute_at do)."""
+    windows config serve the midnight run, where every window counts in
+    full, and every recompute run, where only windows at/after that
+    recompute's own anchor time do)."""
     total = 0.0
     base = date(2000, 1, 1)   # arbitrary -- only used to subtract two times
     for start, end in windows_today:

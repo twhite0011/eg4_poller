@@ -1109,21 +1109,25 @@ class Runner:
         regardless of charge_plan.enabled, so the settings-page tile and
         config.html's readout always show what the formula would compute
         right now, not just after it has actually run once. The ACTUAL
-        write only happens once per day per slot (at the midnight/
-        recompute_at transition) and only when enabled -- poll-based like
-        _automation_loop above, so a restart near either trigger doesn't
-        miss the day's write.
+        write only happens once per ANCHOR per day (see below) and only
+        when enabled -- poll-based like _automation_loop above, so a
+        restart near any anchor doesn't miss that write.
 
-        "Slot" is a function of clock time alone (before recompute_at =
-        "midnight"/estimated, at or after = "recompute"/actual) -- the
-        preview and the real write share that same classification, so a
-        preview checked at 9:59 and the write that fires a minute later at
-        10:00 use the identical formula, just one didn't touch the
-        register.
+        An "anchor" is a clock time the plan re-evaluates at: always 00:00
+        (the estimate), plus every time in charge_plan.recompute_times
+        (each an actual-data recompute -- e.g. 10:00/11:00/12:00/13:00, so
+        an early over/under-estimate gets corrected through the window
+        instead of locking in whatever 10:00 alone produced). "Slot" is
+        which FAMILY the current anchor belongs to: "midnight" for 00:00
+        (usage_ah is an estimate), "recompute" for any recompute_times
+        entry (usage_ah is actual-so-far). The preview and the real write
+        share this same classification -- a preview checked a minute
+        before an anchor and the write that fires a minute after it use
+        the identical formula, just one didn't touch the register.
         """
         CHECK_S = 60
-        ran_midnight_date: date | None = None
-        ran_recompute_date: date | None = None
+        ran_today_date: date | None = None
+        ran_anchors: set[str] = set()
 
         while not self._stop.is_set():
             cfg = self.charge_plan_cfg
@@ -1134,21 +1138,25 @@ class Runner:
                     now = datetime.now(zone)
                     today = now.date()
                     holidays = automation.parse_holidays(self.site_cfg.get("holidays"))
-                    recompute_at = charge_planner.parse_hhmm(cfg.get("recompute_at") or "10:00")
 
-                    if now.time() >= recompute_at:
-                        slot, from_t = "recompute", recompute_at
-                        write = bool(cfg.get("enabled")) and ran_recompute_date != today
-                    else:
-                        slot, from_t = "midnight", charge_planner.parse_hhmm("00:00")
-                        write = bool(cfg.get("enabled")) and ran_midnight_date != today
+                    if ran_today_date != today:
+                        ran_today_date, ran_anchors = today, set()
+
+                    recompute_times = cfg.get("recompute_times") or (
+                        [cfg["recompute_at"]] if cfg.get("recompute_at") else ["10:00"])
+                    anchors = sorted({"00:00", *recompute_times}, key=charge_planner.parse_hhmm)
+                    # Current anchor = the latest one at/before now -- 00:00
+                    # always qualifies, so this is never None.
+                    current = max((a for a in anchors if charge_planner.parse_hhmm(a) <= now.time()),
+                                  key=charge_planner.parse_hhmm)
+
+                    slot = "midnight" if current == "00:00" else "recompute"
+                    from_t = charge_planner.parse_hhmm(current)
+                    write = bool(cfg.get("enabled")) and current not in ran_anchors
 
                     await self._run_charge_plan(mqtt, cfg, slot, today, zone, holidays, from_t, write)
                     if write:
-                        if slot == "midnight":
-                            ran_midnight_date = today
-                        else:
-                            ran_recompute_date = today
+                        ran_anchors.add(current)
                 except Exception as e:
                     LOG.warning("charge_plan: %s", e)
 
@@ -1161,10 +1169,11 @@ class Runner:
     async def _charge_plan_usage_ah(self, cfg: dict, kind: str, today: date, zone: ZoneInfo,
                                      holidays: set[date], use_actual: bool, remaining_ah: float) -> tuple[float, str | None]:
         """usage_ah + which day it came from, for ONE day-kind. `use_actual`
-        is only meaningful when `kind` is today's own actual kind and we're
-        past recompute_at -- there is no "actual today" for the OTHER kind,
-        since today isn't that kind, so it always falls back to the
-        historical estimate regardless of `use_actual`."""
+        is only meaningful when `kind` is today's own actual kind and the
+        current anchor is one of the recompute_times -- there is no
+        "actual today" for the OTHER kind, since today isn't that kind, so
+        it always falls back to the historical estimate regardless of
+        `use_actual`."""
         uw = cfg.get("usage_window") or ["06:00", "10:00"]
         u_start, u_end = charge_planner.parse_hhmm(uw[0]), charge_planner.parse_hhmm(uw[1])
         ic = self.influx_cfg
@@ -1203,10 +1212,11 @@ class Runner:
         whichever one today happens to be. Only today's own kind's
         breakdown is ever actually applied to hardware. `from_t` is the
         clock time this run is FROM: 00:00 for the midnight slot (every
-        off-peak window counts in full), charge_plan.recompute_at for the
-        recompute slot (only the portion of today's windows at/after that
-        time counts, for both hours and forecast solar) -- the same for
-        both kinds, since it's a function of clock time, not day type.
+        off-peak window counts in full), or whichever charge_plan.
+        recompute_times entry is the current anchor for the recompute slot
+        (only the portion of today's windows at/after that time counts,
+        for both hours and forecast solar) -- the same for both kinds,
+        since it's a function of clock time, not day type.
 
         A preview run (write=False) reuses the last hourly forecast
         (self._last_forecast) rather than hitting Open-Meteo itself --

@@ -109,7 +109,7 @@ def _validate(data: dict) -> str | None:
                 return "charge_plan: nominal_voltage_v must be a positive number"
         except (TypeError, ValueError):
             return "charge_plan: nominal_voltage_v must be a number"
-        for tk in ("usage_window", "recompute_at"):
+        for tk in ("usage_window", "recompute_times"):
             v = cp.get(tk)
             times = v if isinstance(v, list) else [v]
             for t in times:

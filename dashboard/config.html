@@ -206,7 +206,13 @@ input::placeholder{color:var(--dim);font-style:italic}
   <div class="grid" style="margin-bottom:10px">
     <div class="field"><label>Protected-usage window start</label><div id="cpUsageStart"></div></div>
     <div class="field"><label>Protected-usage window end</label><div id="cpUsageEnd"></div></div>
-    <div class="field"><label>Recompute at</label><div id="cpRecomputeAt"></div></div>
+  </div>
+  <div class="sub" style="margin:2px 0 6px">Recompute times -- re-evaluates with actual data at each, in case an earlier one over/under-estimated. Leave blank to use fewer than 4.</div>
+  <div class="grid" style="margin-bottom:10px">
+    <div class="field"><label>Recompute 1</label><div id="cpRecompute0"></div></div>
+    <div class="field"><label>Recompute 2</label><div id="cpRecompute1"></div></div>
+    <div class="field"><label>Recompute 3</label><div id="cpRecompute2"></div></div>
+    <div class="field"><label>Recompute 4</label><div id="cpRecompute3"></div></div>
   </div>
   <div class="daytype">
     <h3>Weekday</h3>
@@ -348,9 +354,11 @@ const CP_DEFAULT = {
   enabled: false, device: "", key: "set_ac_charge_current",
   min_a: 0, max_a: 45, nominal_voltage_v: 51.2,
   windows: {weekday: [], weekend_or_holiday: []},
-  usage_window: ["06:00", "10:00"], recompute_at: "10:00",
+  usage_window: ["06:00", "10:00"],
+  recompute_times: ["10:00", "11:00", "12:00", "13:00"],
 };
 const CP_WINDOW_SLOTS = 2;
+const CP_RECOMPUTE_SLOTS = 4;
 
 let config = {site:{lat:null,lon:null,tz:"UTC",holidays:[]}, devices:[], automations:[]};
 let discovered = [];
@@ -401,9 +409,17 @@ async function loadConfig(){
   if (!config.scale) config.scale = {pv:4000, grid:8000, load:6000, batt:6000};
   if (!Array.isArray(config.automations)) config.automations = [];
   if (!config.charge_plan || typeof config.charge_plan !== "object") config.charge_plan = {};
+  // Migrate a pre-recompute_times config (a single recompute_at string)
+  // rather than silently discarding it -- one saved time is still a valid
+  // one-element recompute_times list.
+  if (!config.charge_plan.recompute_times && config.charge_plan.recompute_at){
+    config.charge_plan.recompute_times = [config.charge_plan.recompute_at];
+  }
+  delete config.charge_plan.recompute_at;
   config.charge_plan = Object.assign({}, CP_DEFAULT, config.charge_plan);
   config.charge_plan.windows = Object.assign(
     {weekday: [], weekend_or_holiday: []}, config.charge_plan.windows || {});
+  if (!Array.isArray(config.charge_plan.recompute_times)) config.charge_plan.recompute_times = [];
   render();
 }
 
@@ -561,7 +577,11 @@ function renderChargePlan(){
   const uw = cp.usage_window || ["", ""];
   $("cpUsageStart").innerHTML = timeBox("cpUsageStart", uw[0] || "");
   $("cpUsageEnd").innerHTML = timeBox("cpUsageEnd", uw[1] || "");
-  $("cpRecomputeAt").innerHTML = timeBox("cpRecomputeAt", cp.recompute_at || "");
+
+  const rts = cp.recompute_times || [];
+  for (let i = 0; i < CP_RECOMPUTE_SLOTS; i++){
+    $(`cpRecompute${i}`).innerHTML = timeBox(`cpRecompute${i}`, rts[i] || "");
+  }
 
   for (const [prefix, key] of [["Wd","weekday"], ["We","weekend_or_holiday"]]){
     const wins = cp.windows[key] || [];
@@ -627,7 +647,11 @@ function wireChargePlanInputs(){
   const cp = config.charge_plan;
   wireTimeBox($("cpUsageStart").querySelector(".tin"), v => { cp.usage_window[0] = v; });
   wireTimeBox($("cpUsageEnd").querySelector(".tin"), v => { cp.usage_window[1] = v; });
-  wireTimeBox($("cpRecomputeAt").querySelector(".tin"), v => { cp.recompute_at = v; });
+
+  while (cp.recompute_times.length < CP_RECOMPUTE_SLOTS) cp.recompute_times.push("");
+  for (let i = 0; i < CP_RECOMPUTE_SLOTS; i++){
+    wireTimeBox($(`cpRecompute${i}`).querySelector(".tin"), v => { cp.recompute_times[i] = v; });
+  }
 
   for (const [prefix, key] of [["Wd","weekday"], ["We","weekend_or_holiday"]]){
     for (let i = 0; i < CP_WINDOW_SLOTS; i++){
@@ -860,6 +884,9 @@ $("saveBtn").addEventListener("click", async () => {
     config.charge_plan.windows[key] = (config.charge_plan.windows[key] || [])
       .filter(([s, e]) => s && e);
   }
+  // Same idea for an unused recompute slot -- drop blanks rather than
+  // saving them as empty strings.
+  config.charge_plan.recompute_times = (config.charge_plan.recompute_times || []).filter(Boolean);
 
   $("saveBtn").disabled = true;
   $("saveNote").textContent = "saving...";
