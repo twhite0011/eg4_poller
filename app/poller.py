@@ -686,8 +686,8 @@ class Runner:
         # Last successful forecast.model() result, set at the end of each
         # _forecast_loop iteration -- _charge_plan_loop's continuous preview
         # reads this instead of hitting Open-Meteo itself every tick, since
-        # a forecast is only ever refetched hourly anyway. None until the
-        # first fetch completes after startup.
+        # a forecast is only ever refetched every FORECAST_INTERVAL_S (15
+        # min) anyway. None until the first fetch completes after startup.
         self._last_forecast: dict | None = None
 
         seen_ports: dict[str, str] = {}
@@ -1011,8 +1011,17 @@ class Runner:
             await self._stop.wait()
             return
 
-        # Matches the original inject timing: a short startup delay, then
-        # hourly.
+        # Was hourly (matching the original inject timing) until
+        # charge_plan's continuous preview (_charge_plan_loop, ticking
+        # every 60s) started sitting next to it -- battery state there is
+        # always fresh (every ~5s poll), so an hour-stale forecast made the
+        # preview's amps figure visibly drift over the hour for a reason
+        # that had nothing to do with the plan actually changing: solar's
+        # side of the equation just hadn't moved in up to 59 minutes.
+        # 15 minutes keeps that gap small without hitting Open-Meteo
+        # anywhere near as often as the battery side updates -- the
+        # forecast itself doesn't move much faster than that anyway.
+        FORECAST_INTERVAL_S = 900
         try:
             await asyncio.wait_for(self._stop.wait(), timeout=20)
         except asyncio.TimeoutError:
@@ -1028,9 +1037,9 @@ class Runner:
                 topic = f"{self.base_topic}/derived/forecast"
                 payload = dict(f, tick_ts=result["tick_ts"], series=result["series_for_mqtt"])
                 # RETAINED, unlike the live state topics -- this publishes
-                # only once an hour, so a page loaded in between would
-                # otherwise see nothing. A slightly-old hourly forecast is
-                # still correct, unlike a stale power reading.
+                # only every FORECAST_INTERVAL_S, so a page loaded in
+                # between would otherwise see nothing. A slightly-old
+                # forecast is still correct, unlike a stale power reading.
                 await mqtt.publish(topic, json.dumps(payload, separators=(",", ":")), qos=0, retain=True)
 
                 points = [{"measurement": "forecast", "tags": {"role": "forecast", "source": "open-meteo"},
@@ -1045,7 +1054,7 @@ class Runner:
                 LOG.warning("forecast fetch failed: %s", e)
 
             try:
-                await asyncio.wait_for(self._stop.wait(), timeout=3600)
+                await asyncio.wait_for(self._stop.wait(), timeout=FORECAST_INTERVAL_S)
                 break
             except asyncio.TimeoutError:
                 pass
@@ -1229,11 +1238,12 @@ class Runner:
         for both hours and forecast solar) -- the same for both kinds,
         since it's a function of clock time, not day type.
 
-        A preview run (write=False) reuses the last hourly forecast
-        (self._last_forecast) rather than hitting Open-Meteo itself --
-        this runs every CHECK_S, and the forecast only changes hourly
-        anyway. A real write fetches fresh, since that's the one moment
-        per slot where the freshest possible number actually matters.
+        A preview run (write=False) reuses the last fetched forecast
+        (self._last_forecast, refreshed every FORECAST_INTERVAL_S by
+        _forecast_loop) rather than hitting Open-Meteo itself -- this runs
+        every CHECK_S, far more often than the forecast itself changes. A
+        real write fetches fresh, since that's the one moment per slot
+        where the freshest possible number actually matters.
 
         Returns whether a write was actually CONFIRMED successful --
         False for a preview, for a bailed-out run (no device, no bank
