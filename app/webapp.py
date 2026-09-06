@@ -92,6 +92,45 @@ def _validate(data: dict) -> str | None:
                         "any/weekday/weekend_or_holiday")
             if r.get("value") in (None, ""):
                 return f"automation {aname!r} rule {i+1}: needs a value"
+
+    cp = data.get("charge_plan") or {}
+    if cp.get("enabled"):
+        if not cp.get("device") or not cp.get("key"):
+            return "charge_plan: needs a device and a key"
+        if cp["device"] not in device_names:
+            return f"charge_plan: device {cp['device']!r} is not a configured device"
+        try:
+            if float(cp.get("min_a", 0)) > float(cp.get("max_a", 0)):
+                return "charge_plan: min_a must not exceed max_a"
+        except (TypeError, ValueError):
+            return "charge_plan: min_a/max_a must be numbers"
+        try:
+            if not (float(cp.get("nominal_voltage_v") or 0) > 0):
+                return "charge_plan: nominal_voltage_v must be a positive number"
+        except (TypeError, ValueError):
+            return "charge_plan: nominal_voltage_v must be a number"
+        for tk in ("usage_window", "recompute_at"):
+            v = cp.get(tk)
+            times = v if isinstance(v, list) else [v]
+            for t in times:
+                try:
+                    hh, mm = str(t).split(":")
+                    time(int(hh), int(mm))
+                except (TypeError, ValueError):
+                    return f"charge_plan.{tk}: {t!r} must be HH:MM"
+        windows = cp.get("windows") or {}
+        if not any(windows.get(k) for k in ("weekday", "weekend_or_holiday")):
+            return "charge_plan: needs at least one off-peak window (weekday or weekend_or_holiday)"
+        for kind, wins in windows.items():
+            for i, w in enumerate(wins or []):
+                if not isinstance(w, list) or len(w) != 2:
+                    return f"charge_plan.windows.{kind}[{i+1}]: must be a [start, end] pair"
+                for t in w:
+                    try:
+                        hh, mm = str(t).split(":")
+                        time(int(hh), int(mm))
+                    except (TypeError, ValueError):
+                        return f"charge_plan.windows.{kind}[{i+1}]: {t!r} must be HH:MM"
     return None
 
 

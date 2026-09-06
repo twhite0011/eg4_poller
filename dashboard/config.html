@@ -171,6 +171,50 @@ input::placeholder{color:var(--dim);font-style:italic}
 </div>
 
 <div class="card">
+  <h2>Charge plan</h2>
+  <div class="sub">
+    Computes and writes an AC charge current setting twice a day -- once at
+    midnight (estimated from the most recent comparable day), once at the
+    recompute time (actual data) -- so the battery bank reaches full by the
+    end of the super-off-peak schedule while favoring solar over grid. See
+    app/charge_planner.py for the formula; the full breakdown of the last
+    calculation is shown on the Settings page. One fixed configuration,
+    unlike Automations below -- there's only one bank and one register to
+    drive.
+  </div>
+  <div class="chk" style="margin-bottom:10px"><input type="checkbox" id="cpEnabled"> enabled</div>
+  <div class="grid" style="margin-bottom:10px">
+    <div class="field"><label>Inverter</label>
+      <select id="cpDevice"><option value="">-- pick an inverter --</option></select></div>
+    <div class="field"><label>Setting</label><select id="cpKey"></select></div>
+  </div>
+  <div class="grid" style="margin-bottom:10px">
+    <div class="field"><label>Min amps</label><input id="cpMinA" type="number" step="1" placeholder="0"></div>
+    <div class="field"><label>Max amps</label><input id="cpMaxA" type="number" step="1" placeholder="e.g. 45"></div>
+    <div class="field"><label>Nominal pack voltage</label><input id="cpVolt" type="number" step="0.1" placeholder="e.g. 51.2"></div>
+  </div>
+  <div class="grid" style="margin-bottom:10px">
+    <div class="field"><label>Protected-usage window start</label><div id="cpUsageStart"></div></div>
+    <div class="field"><label>Protected-usage window end</label><div id="cpUsageEnd"></div></div>
+    <div class="field"><label>Recompute at</label><div id="cpRecomputeAt"></div></div>
+  </div>
+  <div class="sub" style="margin:2px 0 6px">Weekday off-peak windows -- leave Window 2 blank if only one applies</div>
+  <div class="grid" style="margin-bottom:10px">
+    <div class="field"><label>Window 1 start</label><div id="cpWdStart0"></div></div>
+    <div class="field"><label>Window 1 end</label><div id="cpWdEnd0"></div></div>
+    <div class="field"><label>Window 2 start</label><div id="cpWdStart1"></div></div>
+    <div class="field"><label>Window 2 end</label><div id="cpWdEnd1"></div></div>
+  </div>
+  <div class="sub" style="margin:2px 0 6px">Weekend/holiday off-peak windows</div>
+  <div class="grid">
+    <div class="field"><label>Window 1 start</label><div id="cpWeStart0"></div></div>
+    <div class="field"><label>Window 1 end</label><div id="cpWeEnd0"></div></div>
+    <div class="field"><label>Window 2 start</label><div id="cpWeStart1"></div></div>
+    <div class="field"><label>Window 2 end</label><div id="cpWeEnd1"></div></div>
+  </div>
+</div>
+
+<div class="card">
   <h2>Automations</h2>
   <div class="sub">
     Rule table: each row below sets a value when its conditions match,
@@ -278,6 +322,18 @@ const keyUnit = k => {
   return m ? m[1] : "";
 };
 
+// Default shape for charge_plan -- see config/config.example.yaml for the
+// schema this mirrors. `windows` here is the on-disk array-of-pairs shape
+// directly ([[start,end],...]); the UI only exposes 2 slots per day-type
+// (see CP_WINDOW_SLOTS below), padding/trimming to that on load/save.
+const CP_DEFAULT = {
+  enabled: false, device: "", key: "set_ac_charge_current",
+  min_a: 0, max_a: 45, nominal_voltage_v: 51.2,
+  windows: {weekday: [], weekend_or_holiday: []},
+  usage_window: ["06:00", "10:00"], recompute_at: "10:00",
+};
+const CP_WINDOW_SLOTS = 2;
+
 let config = {site:{lat:null,lon:null,tz:"UTC",holidays:[]}, devices:[], automations:[]};
 let discovered = [];
 // device name -> latest `values` object from energy/<device>/state, kept
@@ -321,6 +377,10 @@ async function loadConfig(){
   if (!Array.isArray(config.devices)) config.devices = [];
   if (!config.scale) config.scale = {pv:4000, grid:8000, load:6000, batt:6000};
   if (!Array.isArray(config.automations)) config.automations = [];
+  if (!config.charge_plan || typeof config.charge_plan !== "object") config.charge_plan = {};
+  config.charge_plan = Object.assign({}, CP_DEFAULT, config.charge_plan);
+  config.charge_plan.windows = Object.assign(
+    {weekday: [], weekend_or_holiday: []}, config.charge_plan.windows || {});
   render();
 }
 
@@ -450,9 +510,109 @@ function render(){
   $("automations").innerHTML = config.automations.map(autoCard).join("")
     || '<div style="font-family:var(--mono);font-size:11px;color:var(--dim)">no automations configured</div>';
 
+  renderChargePlan();
   wireDeviceInputs();
   wireAutomationInputs();
+  wireChargePlanInputs();
   renderCurrentValues();
+}
+
+/* Charge plan is a single fixed record, not a list -- populate its static
+   inputs directly rather than regenerating a card's worth of markup.
+   Window slots pad out to CP_WINDOW_SLOTS with blanks so a 1-window
+   day-type (e.g. weekend_or_holiday) still gets an empty, usable Window 2
+   pair rather than nothing. */
+function renderChargePlan(){
+  const cp = config.charge_plan;
+  $("cpEnabled").checked = !!cp.enabled;
+  $("cpDevice").innerHTML = '<option value="">-- pick an inverter --</option>' +
+    config.devices.filter(d=>d.type==="modbus").map(d=>
+      `<option value="${d.name}" ${d.name===cp.device?"selected":""}>${d.name}</option>`).join("");
+  $("cpKey").innerHTML = WRITABLE_KEYS.map(([k,label])=>
+    `<option value="${k}" ${k===cp.key?"selected":""}>${label}</option>`).join("");
+  $("cpMinA").value = cp.min_a ?? "";
+  $("cpMaxA").value = cp.max_a ?? "";
+  $("cpVolt").value = cp.nominal_voltage_v ?? "";
+
+  const uw = cp.usage_window || ["", ""];
+  $("cpUsageStart").innerHTML = timeBox("cpUsageStart", uw[0] || "");
+  $("cpUsageEnd").innerHTML = timeBox("cpUsageEnd", uw[1] || "");
+  $("cpRecomputeAt").innerHTML = timeBox("cpRecomputeAt", cp.recompute_at || "");
+
+  for (const [prefix, key] of [["Wd","weekday"], ["We","weekend_or_holiday"]]){
+    const wins = cp.windows[key] || [];
+    for (let i = 0; i < CP_WINDOW_SLOTS; i++){
+      const [s, e] = wins[i] || ["", ""];
+      $(`cp${prefix}Start${i}`).innerHTML = timeBox(`cp${prefix}Start${i}`, s || "");
+      $(`cp${prefix}End${i}`).innerHTML = timeBox(`cp${prefix}End${i}`, e || "");
+    }
+  }
+}
+
+/* Same hh/mm clamp-and-pad behavior as wireAutomationInputs' rule time
+   boxes below (kept as its own small copy rather than a shared helper --
+   this tile's boxes live outside any per-row loop, so there's no natural
+   shared wiring point, and the logic is a few lines either way). `onSet`
+   is called with the finished "HH:MM" string, or "" if both parts are
+   blank -- blank is a valid, meaningful state here (an unused window
+   slot), unlike an automation rule's time_start/time_end. */
+function wireTimeBox(box, onSet){
+  const hh = box.querySelector('[data-part="hh"]');
+  const mm = box.querySelector('[data-part="mm"]');
+  const clamp2 = (inp, hi) => {
+    let v = inp.value.replace(/\D/g, "").slice(0, 2);
+    if (v !== "" && +v > hi) v = String(hi);
+    inp.value = v;
+  };
+  const sync = () => {
+    if (hh.value === "" && mm.value === "") { onSet(""); return; }
+    const pad = v => (v === "" ? "00" : v.padStart(2, "0"));
+    onSet(`${pad(hh.value)}:${pad(mm.value)}`);
+  };
+  hh.addEventListener("input", () => { clamp2(hh, 23); if (hh.value.length===2) mm.focus(); sync(); });
+  mm.addEventListener("input", () => { clamp2(mm, 59); sync(); });
+  for (const inp of [hh, mm]){
+    inp.addEventListener("blur", () => {
+      if (inp.value.length === 1) inp.value = "0" + inp.value;
+      sync();
+    });
+  }
+}
+
+// Static controls (checkbox/selects/number inputs) are fixed DOM elements
+// that persist across render() calls -- unlike the time boxes below, whose
+// containers get fresh innerHTML (and so fresh elements) every render().
+// Wiring these ONCE, at page load, avoids piling up duplicate "change"
+// listeners each time render() runs (e.g. after an automation edit
+// elsewhere on the page). Reads config.charge_plan fresh inside each
+// handler rather than closing over a captured reference, since loadConfig()
+// replaces `config` wholesale on every (re)load.
+function wireChargePlanStatic(){
+  $("cpEnabled").addEventListener("change", () => { config.charge_plan.enabled = $("cpEnabled").checked; });
+  $("cpDevice").addEventListener("change", () => { config.charge_plan.device = $("cpDevice").value; });
+  $("cpKey").addEventListener("change", () => { config.charge_plan.key = $("cpKey").value; });
+  $("cpMinA").addEventListener("change", () => { config.charge_plan.min_a = parseFloat($("cpMinA").value) || 0; });
+  $("cpMaxA").addEventListener("change", () => { config.charge_plan.max_a = parseFloat($("cpMaxA").value) || 0; });
+  $("cpVolt").addEventListener("change", () => { config.charge_plan.nominal_voltage_v = parseFloat($("cpVolt").value) || null; });
+}
+
+// Time boxes, by contrast, DO need re-wiring every render() -- their
+// containers' innerHTML is regenerated each time (see renderChargePlan()),
+// so the previous call's listeners went away with the old elements.
+function wireChargePlanInputs(){
+  const cp = config.charge_plan;
+  wireTimeBox($("cpUsageStart").querySelector(".tin"), v => { cp.usage_window[0] = v; });
+  wireTimeBox($("cpUsageEnd").querySelector(".tin"), v => { cp.usage_window[1] = v; });
+  wireTimeBox($("cpRecomputeAt").querySelector(".tin"), v => { cp.recompute_at = v; });
+
+  for (const [prefix, key] of [["Wd","weekday"], ["We","weekend_or_holiday"]]){
+    for (let i = 0; i < CP_WINDOW_SLOTS; i++){
+      const wins = cp.windows[key];
+      while (wins.length <= i) wins.push(["", ""]);
+      wireTimeBox($(`cp${prefix}Start${i}`).querySelector(".tin"), v => { wins[i][0] = v; });
+      wireTimeBox($(`cp${prefix}End${i}`).querySelector(".tin"), v => { wins[i][1] = v; });
+    }
+  }
 }
 
 /* Live "current: X" readout next to each automation's Setting dropdown,
@@ -611,6 +771,13 @@ $("saveBtn").addEventListener("click", async () => {
     load: parseFloat($("scaleLoad").value) || 6000,
     batt: parseFloat($("scaleBatt").value) || 6000,
   };
+  // Drop empty window slots (an unused Window 2) rather than saving a
+  // meaningless ["",""] pair -- charge_planner.py expects every window it's
+  // given to have a real start and end.
+  for (const key of ["weekday", "weekend_or_holiday"]){
+    config.charge_plan.windows[key] = (config.charge_plan.windows[key] || [])
+      .filter(([s, e]) => s && e);
+  }
 
   $("saveBtn").disabled = true;
   $("saveNote").textContent = "saving...";
@@ -695,6 +862,7 @@ function connectMqtt(){
   } catch (e) {
     log("could not load /api/site: " + (e.message || e), "err");
   }
+  wireChargePlanStatic();
   await loadDiscovered();
   await loadConfig();
   await checkStatus();
