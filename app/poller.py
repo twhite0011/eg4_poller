@@ -683,6 +683,12 @@ class Runner:
         self._stop = asyncio.Event()
         self.derive_state = derive.DeriveState()
         self._http: aiohttp.ClientSession | None = None  # set in run()
+        # Last successful forecast.model() result, set at the end of each
+        # _forecast_loop iteration -- _charge_plan_loop's continuous preview
+        # reads this instead of hitting Open-Meteo itself every tick, since
+        # a forecast is only ever refetched hourly anyway. None until the
+        # first fetch completes after startup.
+        self._last_forecast: dict | None = None
 
         seen_ports: dict[str, str] = {}
         for dev_cfg in devices_cfg:
@@ -1016,6 +1022,7 @@ class Runner:
             try:
                 raw = await forecast.fetch_raw(self._http, lat, lon, tz)
                 result = forecast.model(raw, tz)
+                self._last_forecast = result
                 f = result["fields"]
 
                 topic = f"{self.base_topic}/derived/forecast"
@@ -1098,11 +1105,21 @@ class Runner:
 
     async def _charge_plan_loop(self, mqtt):
         """Grid-charge-current planner -- see app/charge_planner.py for the
-        formula and rationale. Poll-based like _automation_loop above, so a
-        restart near either trigger time doesn't miss the day's run: fires
-        once at midnight and once at charge_plan.recompute_at, each tracked
-        by calendar date so a 60s re-check doesn't re-fire either slot
-        after it's already run today.
+        formula and rationale. Publishes a live PREVIEW every CHECK_S
+        regardless of charge_plan.enabled, so the settings-page tile and
+        config.html's readout always show what the formula would compute
+        right now, not just after it has actually run once. The ACTUAL
+        write only happens once per day per slot (at the midnight/
+        recompute_at transition) and only when enabled -- poll-based like
+        _automation_loop above, so a restart near either trigger doesn't
+        miss the day's write.
+
+        "Slot" is a function of clock time alone (before recompute_at =
+        "midnight"/estimated, at or after = "recompute"/actual) -- the
+        preview and the real write share that same classification, so a
+        preview checked at 9:59 and the write that fires a minute later at
+        10:00 use the identical formula, just one didn't touch the
+        register.
         """
         CHECK_S = 60
         ran_midnight_date: date | None = None
@@ -1110,7 +1127,7 @@ class Runner:
 
         while not self._stop.is_set():
             cfg = self.charge_plan_cfg
-            if cfg.get("enabled") and cfg.get("device") and cfg.get("key"):
+            if cfg.get("device") and cfg.get("key"):
                 try:
                     tz = self.site_cfg.get("tz") or "UTC"
                     zone = ZoneInfo(tz)
@@ -1119,14 +1136,19 @@ class Runner:
                     holidays = automation.parse_holidays(self.site_cfg.get("holidays"))
                     recompute_at = charge_planner.parse_hhmm(cfg.get("recompute_at") or "10:00")
 
-                    if ran_midnight_date != today:
-                        await self._run_charge_plan(mqtt, cfg, "midnight", today, zone, holidays,
-                                                     charge_planner.parse_hhmm("00:00"))
-                        ran_midnight_date = today
-                    elif now.time() >= recompute_at and ran_recompute_date != today:
-                        await self._run_charge_plan(mqtt, cfg, "recompute", today, zone, holidays,
-                                                     recompute_at)
-                        ran_recompute_date = today
+                    if now.time() >= recompute_at:
+                        slot, from_t = "recompute", recompute_at
+                        write = bool(cfg.get("enabled")) and ran_recompute_date != today
+                    else:
+                        slot, from_t = "midnight", charge_planner.parse_hhmm("00:00")
+                        write = bool(cfg.get("enabled")) and ran_midnight_date != today
+
+                    await self._run_charge_plan(mqtt, cfg, slot, today, zone, holidays, from_t, write)
+                    if write:
+                        if slot == "midnight":
+                            ran_midnight_date = today
+                        else:
+                            ran_recompute_date = today
                 except Exception as e:
                     LOG.warning("charge_plan: %s", e)
 
@@ -1137,14 +1159,20 @@ class Runner:
                 pass
 
     async def _run_charge_plan(self, mqtt, cfg: dict, slot: str, today: date,
-                                zone: ZoneInfo, holidays: set[date], from_t) -> None:
-        """One planner run -- gather live + historical + forecast inputs,
-        call charge_planner.compute() (pure), write the result, publish the
-        full breakdown. `from_t` is the clock time this run is FROM: 00:00
-        for the midnight slot (every off-peak window counts in full),
-        charge_plan.recompute_at for the recompute slot (only the portion
-        of today's windows at/after that time counts, for both hours and
-        forecast solar).
+                                zone: ZoneInfo, holidays: set[date], from_t, write: bool) -> None:
+        """One planner computation -- gather live + historical + forecast
+        inputs, call charge_planner.compute() (pure), publish the full
+        breakdown, and (only if `write`) actually apply it. `from_t` is the
+        clock time this run is FROM: 00:00 for the midnight slot (every
+        off-peak window counts in full), charge_plan.recompute_at for the
+        recompute slot (only the portion of today's windows at/after that
+        time counts, for both hours and forecast solar).
+
+        A preview run (write=False) reuses the last hourly forecast
+        (self._last_forecast) rather than hitting Open-Meteo itself --
+        this runs every CHECK_S, and the forecast only changes hourly
+        anyway. A real write fetches fresh, since that's the one moment
+        per slot where the freshest possible number actually matters.
         """
         dev = next((d for d in self.devices if d.name == cfg.get("device")), None)
         if dev is None or not hasattr(dev, "write_holding"):
@@ -1201,10 +1229,15 @@ class Runner:
         solar_kwh = 0.0
         try:
             lat, lon = self.site_cfg.get("lat"), self.site_cfg.get("lon")
-            if lat is not None and lon is not None:
+            fresult = None
+            if write and lat is not None and lon is not None:
                 tz_name = self.site_cfg.get("tz") or "UTC"
                 raw = await forecast.fetch_raw(self._http, lat, lon, tz_name)
                 fresult = forecast.model(raw, tz_name)
+                self._last_forecast = fresult   # keep the preview's cache fresh too
+            elif not write:
+                fresult = self._last_forecast
+            if fresult:
                 solar_kwh = charge_planner.solar_kwh_for_windows(
                     fresult["series"], today, windows_today, from_t, zone)
         except Exception as e:
@@ -1217,14 +1250,17 @@ class Runner:
             min_a=cfg.get("min_a", 0), max_a=cfg.get("max_a", 45),
         )
 
-        result = await dev.write_holding(cfg["key"], breakdown["applied_a"])
-        ok = bool(result.get("ok"))
-        LOG.warning("charge_plan %s: %s -> %s A (%s)", slot, cfg["key"], breakdown["applied_a"],
-                    "ok" if ok else result.get("error"))
+        result: dict = {}
+        ok = None
+        if write:
+            result = await dev.write_holding(cfg["key"], breakdown["applied_a"])
+            ok = bool(result.get("ok"))
+            LOG.warning("charge_plan %s: %s -> %s A (%s)", slot, cfg["key"], breakdown["applied_a"],
+                        "ok" if ok else result.get("error"))
 
         payload = dict(
-            breakdown, slot=slot, date=str(today),
-            day_kind=automation.day_kind(today, holidays),
+            breakdown, slot=slot, mode=("applied" if write else "preview"),
+            date=str(today), day_kind=automation.day_kind(today, holidays),
             usage_source_date=usage_source, write_ok=ok, write_error=result.get("error"),
             device=dev.name, key=cfg["key"], ts=round(time.time(), 3),
         )
@@ -1233,10 +1269,16 @@ class Runner:
                                 json.dumps(payload, separators=(",", ":")), qos=0, retain=True)
         except Exception as e:
             LOG.warning("charge_plan publish failed: %s", e)
-        await self._write_influx([{"measurement": "charge_plan",
-                                    "tags": {"role": "charge_plan", "slot": slot},
-                                    "fields": {k: v for k, v in payload.items() if k not in ("slot",)},
-                                    "timestamp": payload["ts"]}])
+        if write:
+            # History is only worth keeping for the two real applied-per-
+            # day runs -- writing every 60s preview tick would flood
+            # Influx with a mostly-redundant series (bank Ah barely moves
+            # minute to minute, and the forecast it reuses hasn't changed
+            # either).
+            await self._write_influx([{"measurement": "charge_plan",
+                                        "tags": {"role": "charge_plan", "slot": slot},
+                                        "fields": {k: v for k, v in payload.items() if k not in ("slot",)},
+                                        "timestamp": payload["ts"]}])
 
 
 def _sha(path: str) -> str:

@@ -155,8 +155,8 @@ dialog .row{display:flex;gap:10px;justify-content:flex-end}
 
 <div class="card">
   <h2>Automated grid-charge planner</h2>
-  <div class="sub">Computes and writes Setting 6's AC charge current (above) twice a day -- once at midnight (estimated), once at the recompute time (actual) -- so the bank reaches full by the end of super off-peak while favoring solar over grid. See app/charge_planner.py. Configured in config.yaml's charge_plan section (no dedicated UI yet) -- schema documented in config/config.example.yaml.</div>
-  <div id="chargePlanBody">no data yet -- waiting for the first run, or the planner is disabled in config.yaml</div>
+  <div class="sub">Previews this calculation continuously (about once a minute) regardless of whether it's enabled, so you can see what it WOULD do before turning it on. Only actually writes Setting 6's AC charge current (above) twice a day -- once at midnight (estimated), once at the recompute time (actual) -- and only when enabled on the Config page. See app/charge_planner.py.</div>
+  <div id="chargePlanBody">no data yet -- waiting for the first tick</div>
 </div>
 
 <div class="card">
@@ -462,13 +462,18 @@ function renderChargePlan(cp){
   const host = $("chargePlanBody");
   if (!cp){ host.textContent = "no data yet"; return; }
   const when = cp.ts ? new Date(cp.ts*1000).toLocaleString() : "?";
-  const write = cp.write_ok
-    ? `<span class="ok">wrote ${cp.applied_a} A</span>`
-    : `<span class="warn">write FAILED: ${cp.write_error || "unknown error"}</span>`;
+  // mode "preview" ticks every ~60s regardless of charge_plan.enabled --
+  // write_ok is null there, not false, since nothing was attempted.
+  // "applied" only happens once per slot per day, and only when enabled.
+  const write = cp.mode !== "applied"
+    ? `<span style="color:var(--muted)">preview only -- not written (enable charge_plan to apply)</span>`
+    : cp.write_ok
+      ? `<span class="ok">wrote ${cp.applied_a} A</span>`
+      : `<span class="warn">write FAILED: ${cp.write_error || "unknown error"}</span>`;
   host.innerHTML = `
     <div style="margin-bottom:8px">
       <b>${cp.slot === "midnight" ? "Midnight (estimated)" : "Recompute (actual)"}</b>
-      run ${when} -- ${cp.date} (${(cp.day_kind||"").replace(/_/g," ")})
+      ${cp.mode === "applied" ? "applied" : "previewed"} ${when} -- ${cp.date} (${(cp.day_kind||"").replace(/_/g," ")})
     </div>
     <div class="calc">
       <div>Bank: ${cp.remaining_ah} / ${cp.nominal_ah} Ah &rarr; deficit ${cp.deficit_ah} Ah</div>

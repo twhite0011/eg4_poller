@@ -186,7 +186,8 @@ input::placeholder{color:var(--dim);font-style:italic}
   <div class="grid" style="margin-bottom:10px">
     <div class="field"><label>Inverter</label>
       <select id="cpDevice"><option value="">-- pick an inverter --</option></select></div>
-    <div class="field"><label>Setting</label><select id="cpKey"></select></div>
+    <div class="field"><label>Setting</label><select id="cpKey"></select>
+      <div class="cur" id="cpCur">current: -- &middot; calculated: --</div></div>
   </div>
   <div class="grid" style="margin-bottom:10px">
     <div class="field"><label>Min amps</label><input id="cpMinA" type="number" step="1" placeholder="0"></div>
@@ -340,6 +341,11 @@ let discovered = [];
 // live over MQTT so the automation card can show "current: X" next to the
 // Setting dropdown without a trip to the Settings page.
 const liveValues = {};
+// Latest energy/derived/charge_plan payload (retained, republished ~every
+// 60s as a preview even while disabled -- see app/poller.py's
+// _charge_plan_loop). Drives the "current / calculated" readout below the
+// Charge plan tile's Setting dropdown.
+let chargePlan = null;
 
 function log(msg, cls=""){
   const el = $("log");
@@ -634,8 +640,27 @@ function renderCurrentValues(){
     el.textContent = `current: ${vals[auto.key]}${unit ? " " + unit : ""}`;
     el.className = "cur live";
   });
+  renderChargePlanCurrent();
 }
 setInterval(renderCurrentValues, 2000);
+
+// Same "current: X" idea as automations above, plus what the planner would
+// currently calculate -- from chargePlan (energy/derived/charge_plan,
+// republished as a preview roughly every 60s regardless of enabled/state,
+// see app/poller.py's _charge_plan_loop) rather than from a live register
+// read, since the whole point is to see it before turning writes on.
+function renderChargePlanCurrent(){
+  const el = $("cpCur");
+  if (!el) return;
+  const cp = config.charge_plan;
+  const vals = liveValues[cp.device];
+  const cur = (cp.device && cp.key && vals && (cp.key in vals))
+    ? `${vals[cp.key]}${keyUnit(cp.key) ? " " + keyUnit(cp.key) : ""}` : "--";
+  const calc = (chargePlan && chargePlan.applied_a != null)
+    ? `${chargePlan.applied_a} A (${chargePlan.mode === "applied" ? "applied" : "preview"})` : "--";
+  el.textContent = `current: ${cur} · calculated: ${calc}`;
+  el.className = (chargePlan || (vals && cp.key in (vals||{}))) ? "cur live" : "cur";
+}
 
 function wireDeviceInputs(){
   document.querySelectorAll(".dev").forEach(el => {
@@ -850,6 +875,10 @@ function connectMqtt(){
     if (m){
       try { liveValues[m[1]] = JSON.parse(buf.toString()).values || {}; }
       catch (e) { /* malformed payload -- keep the last good values */ }
+    }
+    if (topic === "energy/derived/charge_plan"){
+      try { chargePlan = JSON.parse(buf.toString()); }
+      catch (e) { /* malformed payload -- keep the last good one */ }
     }
   });
 }
