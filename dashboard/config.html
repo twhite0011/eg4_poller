@@ -703,7 +703,7 @@ function renderChargePlanCurrent(){
   const cur = (cp.device && cp.key && vals && (cp.key in vals))
     ? `${vals[cp.key]}${keyUnit(cp.key) ? " " + keyUnit(cp.key) : ""}` : "--";
   const calc = (chargePlan && chargePlan.applied_a != null)
-    ? `${chargePlan.applied_a} A (${chargePlan.mode === "applied" ? "applied" : "preview"})` : "--";
+    ? `${chargePlan.applied_a} A (${chargePlan.mode === "applied" ? "applied" : "preview"}${chargePlan.is_next_day_preview ? ", for tomorrow" : ""})` : "--";
   el.textContent = `current: ${cur} · calculated: ${calc}`;
   el.className = (chargePlan || (vals && cp.key in (vals||{}))) ? "cur live" : "cur";
 }

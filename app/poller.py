@@ -17,7 +17,7 @@ import asyncio
 import glob
 import hashlib
 import json
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 import logging
 import os
@@ -1129,10 +1129,29 @@ class Runner:
         instead of locking in whatever 10:00 alone produced). "Slot" is
         which FAMILY the current anchor belongs to: "midnight" for 00:00
         (usage_ah is an estimate), "recompute" for any recompute_times
-        entry (usage_ah is actual-so-far). The preview and the real write
-        share this same classification -- a preview checked a minute
-        before an anchor and the write that fires a minute after it use
-        the identical formula, just one didn't touch the register.
+        entry (usage_ah is actual-so-far, i.e. 0 -- see
+        _charge_plan_usage_ah). The preview and the real write share this
+        same classification -- a preview checked a minute before an
+        anchor and the write that fires a minute after it use the
+        identical formula, just one didn't touch the register.
+
+        Once today's own kind's LAST off-peak window has ended (14:00 in
+        the worked example, whichever of window 1/2 ends later), there is
+        nothing left to compute for today -- the current anchor would
+        otherwise stay frozen at whatever the last recompute produced,
+        with hours_remaining stuck at (or near) 0, for the rest of the
+        day. Rather than show that increasingly stale snapshot until
+        actual midnight, the preview switches to previewing TOMORROW's
+        midnight run instead: same formula, `today` advanced by one day,
+        from_t back to 00:00. This is preview-only (write is always
+        False here) -- the real midnight run for tomorrow fires on its
+        own via the normal anchor logic the moment the calendar date
+        actually rolls over, using the exact same historical-estimate
+        lookup (previous_day_of_kind), which by then finds today's own
+        just-finished data. Tomorrow's solar forecast is already present
+        in the same fetch (Open-Meteo's response covers ~3 days ahead,
+        see forecast.py's HOURS/forecast_days) -- no separate lookahead
+        fetch or same-day-as-fallback needed.
         """
         CHECK_S = 60
         ran_today_date: date | None = None
@@ -1151,19 +1170,32 @@ class Runner:
                     if ran_today_date != today:
                         ran_today_date, ran_anchors = today, set()
 
-                    recompute_times = cfg.get("recompute_times") or (
-                        [cfg["recompute_at"]] if cfg.get("recompute_at") else ["10:00"])
-                    anchors = sorted({"00:00", *recompute_times}, key=charge_planner.parse_hhmm)
-                    # Current anchor = the latest one at/before now -- 00:00
-                    # always qualifies, so this is never None.
-                    current = max((a for a in anchors if charge_planner.parse_hhmm(a) <= now.time()),
-                                  key=charge_planner.parse_hhmm)
+                    today_kind = automation.day_kind(today, holidays)
+                    todays_windows = charge_planner.windows_for_kind(cfg.get("windows") or {}, today_kind)
+                    todays_last_end = max((e for _, e in todays_windows), default=None)
 
-                    slot = "midnight" if current == "00:00" else "recompute"
-                    from_t = charge_planner.parse_hhmm(current)
-                    write = bool(cfg.get("enabled")) and current not in ran_anchors
+                    if todays_last_end is not None and now.time() >= todays_last_end:
+                        # Today's off-peak cycle is over -- preview
+                        # tomorrow's midnight run instead of a stale
+                        # "nothing left" snapshot. Never writes: tomorrow's
+                        # real midnight anchor handles that on its own once
+                        # the date actually changes.
+                        plan_date = today + timedelta(days=1)
+                        slot, from_t, write, current = "midnight", charge_planner.parse_hhmm("00:00"), False, None
+                    else:
+                        plan_date = today
+                        recompute_times = cfg.get("recompute_times") or (
+                            [cfg["recompute_at"]] if cfg.get("recompute_at") else ["10:00"])
+                        anchors = sorted({"00:00", *recompute_times}, key=charge_planner.parse_hhmm)
+                        # Current anchor = the latest one at/before now --
+                        # 00:00 always qualifies, so this is never None.
+                        current = max((a for a in anchors if charge_planner.parse_hhmm(a) <= now.time()),
+                                      key=charge_planner.parse_hhmm)
+                        slot = "midnight" if current == "00:00" else "recompute"
+                        from_t = charge_planner.parse_hhmm(current)
+                        write = bool(cfg.get("enabled")) and current not in ran_anchors
 
-                    applied = await self._run_charge_plan(mqtt, cfg, slot, today, zone, holidays, from_t, write)
+                    applied = await self._run_charge_plan(mqtt, cfg, slot, plan_date, zone, holidays, from_t, write)
                     # Only consume the anchor on a CONFIRMED successful
                     # write -- same retry-until-it-works behavior
                     # _automation_loop already has. A run that bailed out
@@ -1172,7 +1204,7 @@ class Runner:
                     # but failed there returns False, so the very next
                     # tick tries this same anchor again rather than
                     # silently skipping it for the rest of the day.
-                    if applied:
+                    if applied and current is not None:
                         ran_anchors.add(current)
                 except Exception as e:
                     LOG.warning("charge_plan: %s", e)
@@ -1230,7 +1262,19 @@ class Runner:
         Config page's preview can show "what would this look like on a
         weekday" and "on a weekend" side by side rather than only
         whichever one today happens to be. Only today's own kind's
-        breakdown is ever actually applied to hardware. `from_t` is the
+        breakdown is ever actually applied to hardware.
+
+        `today` is the PLAN date, not necessarily the real calendar date:
+        _charge_plan_loop passes tomorrow's date here once today's own
+        off-peak windows have ended, to preview tomorrow's midnight run
+        rather than a stale "nothing left today" snapshot (always with
+        write=False -- the real midnight run for tomorrow fires on its
+        own once the calendar date actually changes). The returned
+        payload flags this explicitly (is_next_day_preview) rather than
+        leaving it to be inferred. Every "today"/"today_kind" reference
+        below means the PLAN date throughout, not literally today.
+
+        `from_t` is the
         clock time this run is FROM: 00:00 for the midnight slot (every
         off-peak window counts in full), or whichever charge_plan.
         recompute_times entry is the current anchor for the recompute slot
@@ -1325,7 +1369,15 @@ class Runner:
         payload = {
             "by_kind": by_kind, "today_kind": today_kind,
             "slot": slot, "mode": ("applied" if write else "preview"),
-            "date": str(today), "applied_a": today_breakdown["applied_a"],
+            # `today` here is the PLAN date, not necessarily the real
+            # calendar date -- see _charge_plan_loop's "preview tomorrow"
+            # branch, which passes tomorrow's date once today's own
+            # off-peak windows have ended. Flagged explicitly rather than
+            # left for the dashboard to infer from a date comparison, so
+            # "date": <tomorrow> reads as "this is what tomorrow's plan
+            # looks like" and not a wrong "today".
+            "date": str(today), "is_next_day_preview": (today != datetime.now(zone).date()),
+            "applied_a": today_breakdown["applied_a"],
             "write_ok": ok, "write_error": result.get("error"), "write_unchanged": unchanged,
             "device": dev.name, "key": cfg["key"], "ts": round(time.time(), 3),
         }

@@ -498,20 +498,25 @@ function renderChargePlan(cp){
   const host = $("chargePlanBody");
   if (!cp || !cp.by_kind){ host.textContent = "no data yet"; return; }
   const when = cp.ts ? new Date(cp.ts*1000).toLocaleString() : "?";
+  // Once today's own off-peak windows have ended, the loop previews
+  // TOMORROW's midnight run instead of a stale "nothing left" snapshot --
+  // cp.date/cp.today_kind are tomorrow's in that state, flagged explicitly
+  // rather than left to be inferred from a date comparison.
+  const planLabel = cp.is_next_day_preview ? "tomorrow" : "today";
   host.innerHTML = `
     <div style="margin-bottom:8px">
-      <b>${cp.slot === "midnight" ? "Midnight phase (estimated)" : "Recompute phase (actual)"}</b>
-      ${cp.mode === "applied" ? "applied" : "previewed"} ${when} -- today is ${cp.date}, a ${(cp.today_kind||"").replace(/_/g," ")}
+      <b>${cp.is_next_day_preview ? "Next midnight" : cp.slot === "midnight" ? "Midnight phase (estimated)" : "Recompute phase (actual)"}</b>
+      ${cp.mode === "applied" ? "applied" : "previewed"} ${when} -- ${planLabel} is ${cp.date}, a ${(cp.today_kind||"").replace(/_/g," ")}
     </div>
     <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:14px">
       <div>
         <div style="font-family:var(--mono);font-size:10.5px;color:var(--dim);margin-bottom:4px">
-          WEEKDAY ${cp.today_kind==="weekday" ? "&larr; today" : ""}</div>
+          WEEKDAY ${cp.today_kind==="weekday" ? `&larr; ${planLabel}` : ""}</div>
         ${chargePlanKindBlock(cp.by_kind.weekday, "weekday", cp.today_kind==="weekday", cp)}
       </div>
       <div>
         <div style="font-family:var(--mono);font-size:10.5px;color:var(--dim);margin-bottom:4px">
-          WEEKEND / HOLIDAY ${cp.today_kind==="weekend_or_holiday" ? "&larr; today" : ""}</div>
+          WEEKEND / HOLIDAY ${cp.today_kind==="weekend_or_holiday" ? `&larr; ${planLabel}` : ""}</div>
         ${chargePlanKindBlock(cp.by_kind.weekend_or_holiday, "weekend_or_holiday", cp.today_kind==="weekend_or_holiday", cp)}
       </div>
     </div>`;
