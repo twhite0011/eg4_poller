@@ -1288,18 +1288,32 @@ class Runner:
 
         result: dict = {}
         ok = None
+        unchanged = False
         today_breakdown = by_kind[today_kind]
         if write:
-            result = await dev.write_holding(cfg["key"], today_breakdown["applied_a"])
-            ok = bool(result.get("ok"))
-            LOG.warning("charge_plan %s: %s -> %s A (%s)", slot, cfg["key"], today_breakdown["applied_a"],
-                        "ok" if ok else result.get("error"))
+            # Skip the write entirely if the register already reads this
+            # value -- most of the time an hourly recompute agrees closely
+            # with the last one, and there's no reason to re-send an
+            # unchanged setting every anchor (register wear on whatever
+            # backs this on the inverter's side is unknown, and it's just
+            # log/bus noise otherwise). Still counts as a successful
+            # handling of this anchor -- nothing needed to change.
+            current_val = derive.last_value(self.derive_state, cfg["device"], cfg["key"])
+            if current_val is not None and current_val == today_breakdown["applied_a"]:
+                ok, unchanged = True, True
+                LOG.warning("charge_plan %s: %s already %s A -- no write needed",
+                            slot, cfg["key"], today_breakdown["applied_a"])
+            else:
+                result = await dev.write_holding(cfg["key"], today_breakdown["applied_a"])
+                ok = bool(result.get("ok"))
+                LOG.warning("charge_plan %s: %s -> %s A (%s)", slot, cfg["key"], today_breakdown["applied_a"],
+                            "ok" if ok else result.get("error"))
 
         payload = {
             "by_kind": by_kind, "today_kind": today_kind,
             "slot": slot, "mode": ("applied" if write else "preview"),
             "date": str(today), "applied_a": today_breakdown["applied_a"],
-            "write_ok": ok, "write_error": result.get("error"),
+            "write_ok": ok, "write_error": result.get("error"), "write_unchanged": unchanged,
             "device": dev.name, "key": cfg["key"], "ts": round(time.time(), 3),
         }
         try:

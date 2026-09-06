@@ -471,9 +471,11 @@ function chargePlanKindBlock(b, kind, isToday, cp){
   if (isToday){
     write = cp.mode !== "applied"
       ? `<span style="color:var(--muted)">preview only -- not written (enable charge_plan to apply)</span>`
-      : cp.write_ok
-        ? `<span class="ok">wrote ${cp.applied_a} A</span>`
-        : `<span class="warn">write FAILED: ${cp.write_error || "unknown error"}</span>`;
+      : cp.write_unchanged
+        ? `<span class="ok">already ${cp.applied_a} A -- no write needed</span>`
+        : cp.write_ok
+          ? `<span class="ok">wrote ${cp.applied_a} A</span>`
+          : `<span class="warn">write FAILED: ${cp.write_error || "unknown error"}</span>`;
   }
   return `
     <div class="calc">

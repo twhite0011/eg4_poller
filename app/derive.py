@@ -298,6 +298,16 @@ def transform(state: DeriveState, envelope: dict) -> dict | None:
     }
 
 
+def last_value(state: DeriveState, device: str, key: str) -> Any | None:
+    """The most recent decoded value of `key` for `device` (raw fields
+    pass through transform() unchanged, per its own docstring, so this
+    covers register-backed values like set_ac_charge_current too, not
+    just derived ones) -- None if that device hasn't reported yet, or
+    never had this field. Used by app/poller.py's charge planner to skip
+    a write that would just repeat the register's current value."""
+    return (state._last.get(device) or {}).get("fields", {}).get(key)
+
+
 def bank_join(state: DeriveState) -> dict | None:
     """Aggregate every battery pack whose tick_ts is within MAX_SKEW_S of
     the newest. Called once per tick, after every device's transform()."""
