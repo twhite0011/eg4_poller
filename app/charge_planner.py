@@ -28,6 +28,7 @@ job is only to gather the inputs and call compute().
 
 from __future__ import annotations
 
+import math
 from datetime import date, datetime, time as dtime, timedelta, tzinfo as tzinfo_t
 
 from automation import day_kind
@@ -112,15 +113,22 @@ def compute(remaining_ah: float, nominal_ah: float, usage_ah: float, solar_kwh: 
     """The formula, plus every intermediate value -- returned, not just
     logged, so the caller (poller.py) can publish the full breakdown for
     the settings page to display verbatim. A user who can see
-    "deficit 200 - solar 40 + usage 15 = 175, / 10h = 17.5A, clamped to
-    45A max -> 17.5A" can sanity-check the automation the same way this
-    project insists on sanity-checking a register decode -- not just trust
+    "deficit 200 - solar 40 + usage 15 = 175, / 10h = 17.5A -> round up to
+    18A, clamped to 45A max -> 18A" can sanity-check the automation the
+    same way this project insists on sanity-checking a register decode -- not just trust
     a number appearing in a text box."""
     deficit_ah = max(0.0, nominal_ah - remaining_ah)
     solar_ah = (solar_kwh * 1000 / nominal_voltage_v) if nominal_voltage_v else 0.0
     needed_ah = deficit_ah + usage_ah - solar_ah
     raw_a = needed_ah / hours_remaining if hours_remaining > 0 else 0.0
-    applied_a = round(min(max_a, max(min_a, raw_a)), 1)
+    # set_ac_charge_current (register 168) has no fractional resolution --
+    # it's a plain whole-amp register (scale=1). Round UP, not to nearest:
+    # undershooting risks not reaching full by the target time (this
+    # planner's whole point), while overshooting by less than 1 A is
+    # negligible. Ceiling happens BEFORE the min/max clamp, so a value
+    # that rounds up past max_a still gets pulled back down to the
+    # configured ceiling rather than exceeding it.
+    applied_a = min(max_a, max(min_a, math.ceil(raw_a)))
     return {
         "remaining_ah": round(remaining_ah, 2),
         "nominal_ah": round(nominal_ah, 2),
