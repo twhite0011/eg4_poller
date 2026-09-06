@@ -78,6 +78,16 @@ def _f(x):
     return None if x is None else float(x)
 
 
+def kwh_between(series: list[dict], start: datetime, end: datetime) -> float:
+    """Sum of forecast energy (kWh) for hours in `series` whose local
+    timestamp falls in [start, end). Each entry's "w" is a backward-hour
+    average (see model()'s docstring), so w * 1h = Wh directly, same as the
+    daily-total math above -- no separate integration needed. `start`/`end`
+    must be timezone-aware and in the same zone `series` was built with
+    (model()'s own `zone`), or the comparison silently means nothing."""
+    return round(sum(p["w"] / 1000 for p in series if start <= p["dt"] < end), 4)
+
+
 async def fetch_raw(session: aiohttp.ClientSession, lat: float, lon: float, tz: str) -> dict:
     """Raw Open-Meteo response. Raises on network/HTTP failure."""
     # AZIMUTH CONVENTION -- the usual trap. Open-Meteo is SOUTH-referenced
@@ -221,6 +231,12 @@ def model(raw: dict, tz: str) -> dict:
         "fields": fields,
         "tick_ts": now.timestamp(),
         "hourly_points": hourly_points,
+        # Raw per-hour series with real datetime objects (as opposed to
+        # hourly_points' Influx-point shape or series_for_mqtt's string
+        # timestamps) -- for callers that need to filter by an arbitrary
+        # local-time window rather than just "today"/"tomorrow"/"remaining".
+        # See kwh_between() below; app/charge_planner.py is the first user.
+        "series": series,
         # For the retained energy/derived/forecast MQTT payload -- unlike
         # live state topics, this one IS retained: it publishes only once an
         # hour, so a page loaded in between would otherwise see nothing, and

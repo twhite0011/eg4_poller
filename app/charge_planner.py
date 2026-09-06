@@ -1,0 +1,127 @@
+"""Grid-charge-current planner -- computes how many amps set_ac_charge_current
+should be set to so the battery bank reaches (close to) 100% by the end of
+today's super-off-peak schedule, while leaving room for solar to do as much
+of the work as possible instead of grid.
+
+The formula (worked out by hand first, this just automates it):
+
+    deficit_ah = nominal_ah - remaining_ah        (how much is left to add)
+    needed_ah  = deficit_ah + usage_ah - solar_ah  (usage: expected/actual
+                                                     draw in the protected
+                                                     morning window; solar:
+                                                     forecast production
+                                                     before the target time)
+    amps       = needed_ah / hours_remaining       (spread across the
+                                                     off-peak grid hours
+                                                     still ahead today)
+
+Run twice a day by app/poller.py's Runner (see _charge_plan_loop there):
+once at midnight, with an ESTIMATED usage_ah (the same weekday/weekend gap
+from the most recent comparable day, via app/influx_query.py) and a same-day
+forecast; once again at whatever `recompute_at` is configured (10:00 in the
+worked example), with usage_ah replaced by the ACTUAL Ah drawn so far today
+(now measurable) and a freshly-fetched forecast for just the remaining
+window. Everything here is a pure function -- no I/O, no clock reads --
+so the arithmetic can be tested and reasoned about on its own; poller.py's
+job is only to gather the inputs and call compute().
+"""
+
+from __future__ import annotations
+
+from datetime import date, datetime, time as dtime, timedelta, tzinfo as tzinfo_t
+
+from automation import day_kind
+from forecast import kwh_between
+
+
+def parse_hhmm(s: str) -> dtime:
+    hh, mm = s.split(":")
+    return dtime(int(hh), int(mm))
+
+
+def windows_for_day(windows_cfg: dict, today: date, holidays: set[date]) -> list[tuple[dtime, dtime]]:
+    """windows_cfg is charge_plan.windows from config.yaml: {"weekday": [[start,end],...],
+    "weekend_or_holiday": [[start,end],...]}. Returns today's list as parsed
+    time objects, or [] if that day-kind has no entry (nothing scheduled)."""
+    raw = windows_cfg.get(day_kind(today, holidays)) or []
+    return [(parse_hhmm(s), parse_hhmm(e)) for s, e in raw]
+
+
+def hours_remaining_from(windows_today: list[tuple[dtime, dtime]], from_t: dtime) -> float:
+    """Total hours across `windows_today` that fall at/after `from_t`. A
+    window entirely before from_t contributes 0; one straddling it
+    contributes only its remaining portion (this is what makes the same
+    windows config serve both the midnight run, where every window counts
+    in full, and the recompute run, where only windows at/after
+    recompute_at do)."""
+    total = 0.0
+    base = date(2000, 1, 1)   # arbitrary -- only used to subtract two times
+    for start, end in windows_today:
+        s = max(start, from_t)
+        if end > s:
+            total += (datetime.combine(base, end) - datetime.combine(base, s)).total_seconds() / 3600
+    return total
+
+
+def previous_matching_day(today: date, holidays: set[date], max_lookback: int = 14) -> date | None:
+    """The most recent day before `today` that's the same kind (weekday vs
+    weekend_or_holiday) -- so a Monday's estimate is compared against the
+    last weekday (Friday, typically), not literally "yesterday" (Sunday,
+    a different kind of day entirely). None if nothing matches within
+    max_lookback days, which should only happen if holidays is badly
+    misconfigured (e.g. every day marked a holiday)."""
+    kind = day_kind(today, holidays)
+    d = today
+    for _ in range(max_lookback):
+        d = d - timedelta(days=1)
+        if day_kind(d, holidays) == kind:
+            return d
+    return None
+
+
+def solar_kwh_for_windows(series: list[dict], today: date, windows_today: list[tuple[dtime, dtime]],
+                           from_t: dtime, zone: tzinfo_t) -> float:
+    """Forecast solar (kWh) inside today's charge windows, restricted to
+    the portion at/after from_t -- the same clipping hours_remaining_from
+    does for hours, applied to forecast.kwh_between's datetime ranges
+    instead of a plain duration. A window entirely before from_t
+    contributes nothing (it's already in the past by the time this runs)."""
+    total = 0.0
+    for start, end in windows_today:
+        s = max(start, from_t)
+        if end <= s:
+            continue
+        total += kwh_between(series, datetime.combine(today, s, zone), datetime.combine(today, end, zone))
+    return round(total, 4)
+
+
+def compute(remaining_ah: float, nominal_ah: float, usage_ah: float, solar_kwh: float,
+            nominal_voltage_v: float, hours_remaining: float,
+            min_a: float, max_a: float) -> dict:
+    """The formula, plus every intermediate value -- returned, not just
+    logged, so the caller (poller.py) can publish the full breakdown for
+    the settings page to display verbatim. A user who can see
+    "deficit 200 - solar 40 + usage 15 = 175, / 10h = 17.5A, clamped to
+    45A max -> 17.5A" can sanity-check the automation the same way this
+    project insists on sanity-checking a register decode -- not just trust
+    a number appearing in a text box."""
+    deficit_ah = max(0.0, nominal_ah - remaining_ah)
+    solar_ah = (solar_kwh * 1000 / nominal_voltage_v) if nominal_voltage_v else 0.0
+    needed_ah = deficit_ah + usage_ah - solar_ah
+    raw_a = needed_ah / hours_remaining if hours_remaining > 0 else 0.0
+    applied_a = round(min(max_a, max(min_a, raw_a)), 1)
+    return {
+        "remaining_ah": round(remaining_ah, 2),
+        "nominal_ah": round(nominal_ah, 2),
+        "deficit_ah": round(deficit_ah, 2),
+        "usage_ah": round(usage_ah, 2),
+        "solar_kwh": round(solar_kwh, 3),
+        "nominal_voltage_v": nominal_voltage_v,
+        "solar_ah": round(solar_ah, 2),
+        "needed_ah": round(needed_ah, 2),
+        "hours_remaining": round(hours_remaining, 2),
+        "raw_a": round(raw_a, 2),
+        "min_a": min_a,
+        "max_a": max_a,
+        "applied_a": applied_a,
+    }

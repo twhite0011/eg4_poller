@@ -50,6 +50,15 @@ def _day_matches(kind: str, today: date, holidays: set[date]) -> bool:
     return False
 
 
+def day_kind(today: date, holidays: set[date]) -> str:
+    """"weekday" or "weekend_or_holiday" for `today` -- the same
+    classification _day_matches uses internally, exposed for callers
+    outside this module that need to know which bucket a date falls into
+    rather than just testing a rule against it (app/charge_planner.py's
+    previous-matching-day lookup)."""
+    return "weekend_or_holiday" if _day_matches("weekend_or_holiday", today, holidays) else "weekday"
+
+
 def evaluate(rules: list[dict], now: datetime, holidays: set[date]):
     """Returns the value of the first matching rule, or None if none match
     (nothing to write -- the setting is left alone). `now` must already be

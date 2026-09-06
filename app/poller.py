@@ -17,7 +17,7 @@ import asyncio
 import glob
 import hashlib
 import json
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from zoneinfo import ZoneInfo
 import logging
 import os
@@ -37,9 +37,11 @@ import aiomqtt
 
 import armlock
 import automation
+import charge_planner
 import derive
 import devconfig
 import forecast
+import influx_query
 import influx_write
 import webapp
 
@@ -651,7 +653,8 @@ class InverterDevice:
 
 class Runner:
     def __init__(self, devices_cfg: list[dict], mqtt_cfg: dict, site_cfg: dict, influx_cfg: dict,
-                 armlock_: armlock.ArmLock | None = None, automations_cfg: list[dict] | None = None):
+                 armlock_: armlock.ArmLock | None = None, automations_cfg: list[dict] | None = None,
+                 charge_plan_cfg: dict | None = None):
         self.mqtt_cfg = mqtt_cfg
         self.base_topic: str = mqtt_cfg.get("base_topic", "energy")
         self.site_cfg = site_cfg
@@ -660,6 +663,11 @@ class Runner:
         # not nested under it, so it needs its own parameter rather than
         # living on self.site_cfg like tz/holidays do.
         self.automations_cfg = automations_cfg or []
+        # See app/charge_planner.py -- same reasoning as automations_cfg
+        # above, its own top-level config section, self-contained (carries
+        # its own off-peak windows rather than reading automations_cfg's,
+        # so the two features don't silently depend on each other's shape).
+        self.charge_plan_cfg = charge_plan_cfg or {}
         # Shared with webapp.py's /api/arm -- same object, so a session that
         # armed through the HTTP API is exactly what gets checked here
         # before any real (non-dry-run) write is executed. See app/armlock.py.
@@ -755,6 +763,7 @@ class Runner:
                         coros.append(self._commands(mqtt))
                         coros.append(self._forecast_loop(mqtt))
                         coros.append(self._automation_loop(mqtt))
+                        coros.append(self._charge_plan_loop(mqtt))
                         tasks = [asyncio.ensure_future(c) for c in coros]
                         # _commands blocks on `async for msg in mqtt.messages`,
                         # which nothing about self._stop being set can ever
@@ -1087,6 +1096,148 @@ class Runner:
             except asyncio.TimeoutError:
                 pass
 
+    async def _charge_plan_loop(self, mqtt):
+        """Grid-charge-current planner -- see app/charge_planner.py for the
+        formula and rationale. Poll-based like _automation_loop above, so a
+        restart near either trigger time doesn't miss the day's run: fires
+        once at midnight and once at charge_plan.recompute_at, each tracked
+        by calendar date so a 60s re-check doesn't re-fire either slot
+        after it's already run today.
+        """
+        CHECK_S = 60
+        ran_midnight_date: date | None = None
+        ran_recompute_date: date | None = None
+
+        while not self._stop.is_set():
+            cfg = self.charge_plan_cfg
+            if cfg.get("enabled") and cfg.get("device") and cfg.get("key"):
+                try:
+                    tz = self.site_cfg.get("tz") or "UTC"
+                    zone = ZoneInfo(tz)
+                    now = datetime.now(zone)
+                    today = now.date()
+                    holidays = automation.parse_holidays(self.site_cfg.get("holidays"))
+                    recompute_at = charge_planner.parse_hhmm(cfg.get("recompute_at") or "10:00")
+
+                    if ran_midnight_date != today:
+                        await self._run_charge_plan(mqtt, cfg, "midnight", today, zone, holidays,
+                                                     charge_planner.parse_hhmm("00:00"))
+                        ran_midnight_date = today
+                    elif now.time() >= recompute_at and ran_recompute_date != today:
+                        await self._run_charge_plan(mqtt, cfg, "recompute", today, zone, holidays,
+                                                     recompute_at)
+                        ran_recompute_date = today
+                except Exception as e:
+                    LOG.warning("charge_plan: %s", e)
+
+            try:
+                await asyncio.wait_for(self._stop.wait(), timeout=CHECK_S)
+                break
+            except asyncio.TimeoutError:
+                pass
+
+    async def _run_charge_plan(self, mqtt, cfg: dict, slot: str, today: date,
+                                zone: ZoneInfo, holidays: set[date], from_t) -> None:
+        """One planner run -- gather live + historical + forecast inputs,
+        call charge_planner.compute() (pure), write the result, publish the
+        full breakdown. `from_t` is the clock time this run is FROM: 00:00
+        for the midnight slot (every off-peak window counts in full),
+        charge_plan.recompute_at for the recompute slot (only the portion
+        of today's windows at/after that time counts, for both hours and
+        forecast solar).
+        """
+        dev = next((d for d in self.devices if d.name == cfg.get("device")), None)
+        if dev is None or not hasattr(dev, "write_holding"):
+            LOG.warning("charge_plan: device %r not found or not writable", cfg.get("device"))
+            return
+
+        bank = derive.bank_join(self.derive_state)
+        if not bank or "remaining_ah" not in bank["fields"] or "nominal_ah" not in bank["fields"]:
+            LOG.warning("charge_plan: bank Ah not available yet -- skipping this run, will retry")
+            return
+        remaining_ah = bank["fields"]["remaining_ah"]
+        nominal_ah = bank["fields"]["nominal_ah"]
+
+        windows_today = charge_planner.windows_for_day(cfg.get("windows") or {}, today, holidays)
+        hours_remaining = charge_planner.hours_remaining_from(windows_today, from_t)
+
+        uw = cfg.get("usage_window") or ["06:00", "10:00"]
+        u_start, u_end = charge_planner.parse_hhmm(uw[0]), charge_planner.parse_hhmm(uw[1])
+
+        usage_ah, usage_source = 0.0, None
+        try:
+            ic = self.influx_cfg
+            if ic.get("token"):
+                if slot == "midnight":
+                    # Estimate: the same gap on the most recent comparable
+                    # day (same weekday-vs-weekend kind as today).
+                    src_day = charge_planner.previous_matching_day(today, holidays)
+                    if src_day is not None:
+                        ah_start = await influx_query.value_near(
+                            self._http, ic["url"], ic["token"], ic["org"], ic["bucket"],
+                            "bank", {"role": "bank"}, "remaining_ah",
+                            datetime.combine(src_day, u_start, zone))
+                        ah_end = await influx_query.value_near(
+                            self._http, ic["url"], ic["token"], ic["org"], ic["bucket"],
+                            "bank", {"role": "bank"}, "remaining_ah",
+                            datetime.combine(src_day, u_end, zone))
+                        if ah_start is not None and ah_end is not None:
+                            usage_ah = max(0.0, ah_start - ah_end)
+                            usage_source = str(src_day)
+                else:
+                    # Recompute: the ACTUAL draw so far today -- u_start's
+                    # historical value vs the live current one, no estimate
+                    # needed any more.
+                    ah_start = await influx_query.value_near(
+                        self._http, ic["url"], ic["token"], ic["org"], ic["bucket"],
+                        "bank", {"role": "bank"}, "remaining_ah",
+                        datetime.combine(today, u_start, zone))
+                    if ah_start is not None:
+                        usage_ah = max(0.0, ah_start - remaining_ah)
+                        usage_source = str(today)
+        except Exception as e:
+            LOG.warning("charge_plan: usage lookup failed, treating as 0: %s", e)
+
+        solar_kwh = 0.0
+        try:
+            lat, lon = self.site_cfg.get("lat"), self.site_cfg.get("lon")
+            if lat is not None and lon is not None:
+                tz_name = self.site_cfg.get("tz") or "UTC"
+                raw = await forecast.fetch_raw(self._http, lat, lon, tz_name)
+                fresult = forecast.model(raw, tz_name)
+                solar_kwh = charge_planner.solar_kwh_for_windows(
+                    fresult["series"], today, windows_today, from_t, zone)
+        except Exception as e:
+            LOG.warning("charge_plan: forecast fetch failed, treating solar as 0: %s", e)
+
+        breakdown = charge_planner.compute(
+            remaining_ah=remaining_ah, nominal_ah=nominal_ah, usage_ah=usage_ah,
+            solar_kwh=solar_kwh, nominal_voltage_v=cfg.get("nominal_voltage_v") or 51.2,
+            hours_remaining=hours_remaining,
+            min_a=cfg.get("min_a", 0), max_a=cfg.get("max_a", 45),
+        )
+
+        result = await dev.write_holding(cfg["key"], breakdown["applied_a"])
+        ok = bool(result.get("ok"))
+        LOG.warning("charge_plan %s: %s -> %s A (%s)", slot, cfg["key"], breakdown["applied_a"],
+                    "ok" if ok else result.get("error"))
+
+        payload = dict(
+            breakdown, slot=slot, date=str(today),
+            day_kind=automation.day_kind(today, holidays),
+            usage_source_date=usage_source, write_ok=ok, write_error=result.get("error"),
+            device=dev.name, key=cfg["key"], ts=round(time.time(), 3),
+        )
+        try:
+            await mqtt.publish(f"{self.base_topic}/derived/charge_plan",
+                                json.dumps(payload, separators=(",", ":")), qos=0, retain=True)
+        except Exception as e:
+            LOG.warning("charge_plan publish failed: %s", e)
+        await self._write_influx([{"measurement": "charge_plan",
+                                    "tags": {"role": "charge_plan", "slot": slot},
+                                    "fields": {k: v for k, v in payload.items() if k not in ("slot",)},
+                                    "timestamp": payload["ts"]}])
+
 
 def _sha(path: str) -> str:
     """Short digest of a mounted file, logged at startup.
@@ -1212,7 +1363,8 @@ async def main():
     startup_error = None
     try:
         runner = Runner(cfg["devices"], mqtt_cfg, cfg["site"], influx_cfg, lock,
-                         automations_cfg=cfg.get("automations"))
+                         automations_cfg=cfg.get("automations"),
+                         charge_plan_cfg=cfg.get("charge_plan"))
     except SystemExit as e:
         startup_error = str(e)
         LOG.error("config invalid -- polling disabled until fixed via the Config page: %s", startup_error)

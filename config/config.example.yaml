@@ -27,6 +27,8 @@ devices: []
 
 automations: []
 
+charge_plan: {}   # see app/charge_planner.py -- schema reference below
+
 # --- Schema reference --------------------------------------------------
 # One entry per physical device. `name` is the MQTT topic segment
 # (energy/<name>/state) and must be unique. `port` is a /dev/serial/by-id/...
@@ -95,3 +97,31 @@ automations: []
 #   rules:
 #     - {days: weekend_or_holiday, value: "10:00"}   # most specific first
 #     - {days: any,                value: "04:30"}   # catch-all -- leave no gap
+#
+# --- Charge plan (see app/charge_planner.py) ---------------------------
+# ONE section, not a list like automations above -- there's only one bank
+# and one grid-charge-current register to drive. Computes and writes `key`
+# (must be a `writable: true` register, min/max still enforced from the
+# register map same as any other write) twice a day: once at midnight
+# (usage_ah is an ESTIMATE, the same weekday/weekend gap measured on the
+# most recent comparable day) and again at recompute_at (usage_ah becomes
+# the ACTUAL Ah drawn so far today, and the solar forecast is re-fetched
+# fresh rather than reusing the last hourly cache) -- see the module
+# docstring for the exact formula. Runs server-side, same validated write
+# path (and same arm-lock bypass, for the same reason) as automations.
+#
+# charge_plan:
+#   enabled: true
+#   device: inverter_1
+#   key: set_ac_charge_current
+#   min_a: 0
+#   max_a: 45              # hard ceiling below the register's own 125A --
+#                           # size this to what your bank/wiring can take
+#   nominal_voltage_v: 51.2  # for converting the solar forecast's kWh into
+#                             # Ah -- a fixed nominal, not live pack voltage,
+#                             # is precise enough for a planning estimate
+#   windows:                 # the off-peak schedule itself, in ONE place --
+#     weekday: [["00:00","06:00"], ["10:00","14:00"]]
+#     weekend_or_holiday: [["00:00","14:00"]]
+#   usage_window: ["06:00", "10:00"]   # the protected/measured morning gap
+#   recompute_at: "10:00"              # must be >= usage_window's end
