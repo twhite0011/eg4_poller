@@ -1154,8 +1154,16 @@ class Runner:
                     from_t = charge_planner.parse_hhmm(current)
                     write = bool(cfg.get("enabled")) and current not in ran_anchors
 
-                    await self._run_charge_plan(mqtt, cfg, slot, today, zone, holidays, from_t, write)
-                    if write:
+                    applied = await self._run_charge_plan(mqtt, cfg, slot, today, zone, holidays, from_t, write)
+                    # Only consume the anchor on a CONFIRMED successful
+                    # write -- same retry-until-it-works behavior
+                    # _automation_loop already has. A run that bailed out
+                    # early (no bank data yet, right after a restart; no
+                    # device found) or a write that reached the register
+                    # but failed there returns False, so the very next
+                    # tick tries this same anchor again rather than
+                    # silently skipping it for the rest of the day.
+                    if applied:
                         ran_anchors.add(current)
                 except Exception as e:
                     LOG.warning("charge_plan: %s", e)
@@ -1204,7 +1212,7 @@ class Runner:
         return 0.0, None
 
     async def _run_charge_plan(self, mqtt, cfg: dict, slot: str, today: date,
-                                zone: ZoneInfo, holidays: set[date], from_t, write: bool) -> None:
+                                zone: ZoneInfo, holidays: set[date], from_t, write: bool) -> bool:
         """One planner tick -- computes the FULL breakdown for BOTH day
         kinds (weekday and weekend_or_holiday), not just today's, so the
         Config page's preview can show "what would this look like on a
@@ -1223,16 +1231,25 @@ class Runner:
         this runs every CHECK_S, and the forecast only changes hourly
         anyway. A real write fetches fresh, since that's the one moment
         per slot where the freshest possible number actually matters.
+
+        Returns whether a write was actually CONFIRMED successful --
+        False for a preview, for a bailed-out run (no device, no bank
+        data yet), or for a write that reached the register but was
+        rejected there. The caller (_charge_plan_loop) uses this, not the
+        `write` it was asked to attempt, to decide whether this anchor is
+        done for the day -- a transient failure right after a restart
+        must not permanently skip today's write the way trusting the
+        input `write` flag alone would.
         """
         dev = next((d for d in self.devices if d.name == cfg.get("device")), None)
         if dev is None or not hasattr(dev, "write_holding"):
             LOG.warning("charge_plan: device %r not found or not writable", cfg.get("device"))
-            return
+            return False
 
         bank = derive.bank_join(self.derive_state)
         if not bank or "remaining_ah" not in bank["fields"] or "nominal_ah" not in bank["fields"]:
             LOG.warning("charge_plan: bank Ah not available yet -- skipping this run, will retry")
-            return
+            return False
         remaining_ah = bank["fields"]["remaining_ah"]
         nominal_ah = bank["fields"]["nominal_ah"]
 
@@ -1271,17 +1288,17 @@ class Runner:
 
         result: dict = {}
         ok = None
-        applied = by_kind[today_kind]
+        today_breakdown = by_kind[today_kind]
         if write:
-            result = await dev.write_holding(cfg["key"], applied["applied_a"])
+            result = await dev.write_holding(cfg["key"], today_breakdown["applied_a"])
             ok = bool(result.get("ok"))
-            LOG.warning("charge_plan %s: %s -> %s A (%s)", slot, cfg["key"], applied["applied_a"],
+            LOG.warning("charge_plan %s: %s -> %s A (%s)", slot, cfg["key"], today_breakdown["applied_a"],
                         "ok" if ok else result.get("error"))
 
         payload = {
             "by_kind": by_kind, "today_kind": today_kind,
             "slot": slot, "mode": ("applied" if write else "preview"),
-            "date": str(today), "applied_a": applied["applied_a"],
+            "date": str(today), "applied_a": today_breakdown["applied_a"],
             "write_ok": ok, "write_error": result.get("error"),
             "device": dev.name, "key": cfg["key"], "ts": round(time.time(), 3),
         }
@@ -1299,8 +1316,9 @@ class Runner:
             # hypothetical other kind isn't what actually happened.
             await self._write_influx([{"measurement": "charge_plan",
                                         "tags": {"role": "charge_plan", "slot": slot, "kind": today_kind},
-                                        "fields": {k: v for k, v in applied.items() if k != "usage_source_date"},
+                                        "fields": {k: v for k, v in today_breakdown.items() if k != "usage_source_date"},
                                         "timestamp": payload["ts"]}])
+        return ok is True
 
 
 def _sha(path: str) -> str:
