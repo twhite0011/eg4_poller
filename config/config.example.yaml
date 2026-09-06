@@ -121,6 +121,12 @@ charge_plan: {}   # see app/charge_planner.py -- schema reference below
 #   nominal_voltage_v: 51.2  # for converting the solar forecast's kWh into
 #                             # Ah -- a fixed nominal, not live pack voltage,
 #                             # is precise enough for a planning estimate
+#   baseline_load_w: 100     # the inverter/house's own steady draw, served
+#                             # from solar FIRST -- without this the plan
+#                             # always overestimates solar's contribution to
+#                             # charging (the forecast is gross production,
+#                             # not what's left over) and undercharges by
+#                             # exactly that gap. 0 disables the correction.
 #   windows:                 # the off-peak schedule itself, in ONE place --
 #     weekday: [["00:00","06:00"], ["10:00","14:00"]]
 #     weekend_or_holiday: [["00:00","14:00"]]

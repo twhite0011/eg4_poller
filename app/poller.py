@@ -1282,6 +1282,7 @@ class Runner:
                 solar_kwh=solar_kwh, nominal_voltage_v=cfg.get("nominal_voltage_v") or 51.2,
                 hours_remaining=hours_remaining,
                 min_a=cfg.get("min_a", 0), max_a=cfg.get("max_a", 45),
+                baseline_load_w=cfg.get("baseline_load_w") or 0.0,
             )
             by_kind[kind] = dict(breakdown, usage_source_date=usage_source,
                                   usage_is_actual=(slot == "recompute" and kind == today_kind))

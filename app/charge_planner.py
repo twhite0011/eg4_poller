@@ -5,15 +5,23 @@ of the work as possible instead of grid.
 
 The formula (worked out by hand first, this just automates it):
 
-    deficit_ah = nominal_ah - remaining_ah        (how much is left to add)
-    needed_ah  = deficit_ah + usage_ah - solar_ah  (usage: expected/actual
-                                                     draw in the protected
-                                                     morning window; solar:
-                                                     forecast production
-                                                     before the target time)
-    amps       = needed_ah / hours_remaining       (spread across the
-                                                     off-peak grid hours
-                                                     still ahead today)
+    deficit_ah  = nominal_ah - remaining_ah        (how much is left to add)
+    solar_ah    = max(0, gross_solar_ah - baseline_load_ah)
+                                                    (gross_solar_ah: the
+                                                     forecast's raw PV
+                                                     production, converted
+                                                     to Ah; baseline_load_ah:
+                                                     the inverter/house's own
+                                                     steady draw over the
+                                                     same hours, served from
+                                                     that solar FIRST -- see
+                                                     compute()'s docstring)
+    needed_ah   = deficit_ah + usage_ah - solar_ah  (usage: expected/actual
+                                                      draw in the protected
+                                                      morning window)
+    amps        = needed_ah / hours_remaining       (spread across the
+                                                      off-peak grid hours
+                                                      still ahead today)
 
 Run by app/poller.py's Runner (see _charge_plan_loop there): once at
 midnight, with an ESTIMATED usage_ah (the same weekday/weekend gap from
@@ -111,16 +119,30 @@ def solar_kwh_for_windows(series: list[dict], today: date, windows_today: list[t
 
 def compute(remaining_ah: float, nominal_ah: float, usage_ah: float, solar_kwh: float,
             nominal_voltage_v: float, hours_remaining: float,
-            min_a: float, max_a: float) -> dict:
+            min_a: float, max_a: float, baseline_load_w: float = 0.0) -> dict:
     """The formula, plus every intermediate value -- returned, not just
     logged, so the caller (poller.py) can publish the full breakdown for
     the settings page to display verbatim. A user who can see
     "deficit 200 - solar 40 + usage 15 = 175, / 10h = 17.5A -> round up to
     18A, clamped to 45A max -> 18A" can sanity-check the automation the
     same way this project insists on sanity-checking a register decode -- not just trust
-    a number appearing in a text box."""
+    a number appearing in a text box.
+
+    `baseline_load_w` is the inverter/house's own steady draw, served from
+    solar FIRST before any surplus reaches the battery -- the solar
+    forecast is gross PV production, not what's left over for charging, so
+    without this correction the plan always overestimates solar's
+    contribution and undercharges by exactly that gap. Subtracted as Ah
+    over `hours_remaining` (same conversion as solar_kwh's own), floored
+    at 0 -- a baseline load bigger than the forecast solar just means
+    solar contributes nothing to charging this window, not a negative
+    contribution (that shortfall already shows up through usage_ah, which
+    is measured Ah drawn from the battery, not derived from this load
+    figure)."""
     deficit_ah = max(0.0, nominal_ah - remaining_ah)
-    solar_ah = (solar_kwh * 1000 / nominal_voltage_v) if nominal_voltage_v else 0.0
+    solar_ah_gross = (solar_kwh * 1000 / nominal_voltage_v) if nominal_voltage_v else 0.0
+    baseline_ah = ((baseline_load_w * hours_remaining) / nominal_voltage_v) if nominal_voltage_v else 0.0
+    solar_ah = max(0.0, solar_ah_gross - baseline_ah)
     needed_ah = deficit_ah + usage_ah - solar_ah
     raw_a = needed_ah / hours_remaining if hours_remaining > 0 else 0.0
     # set_ac_charge_current (register 168) has no fractional resolution --
@@ -138,6 +160,9 @@ def compute(remaining_ah: float, nominal_ah: float, usage_ah: float, solar_kwh: 
         "usage_ah": round(usage_ah, 2),
         "solar_kwh": round(solar_kwh, 3),
         "nominal_voltage_v": nominal_voltage_v,
+        "baseline_load_w": baseline_load_w,
+        "solar_ah_gross": round(solar_ah_gross, 2),
+        "baseline_ah": round(baseline_ah, 2),
         "solar_ah": round(solar_ah, 2),
         "needed_ah": round(needed_ah, 2),
         "hours_remaining": round(hours_remaining, 2),
