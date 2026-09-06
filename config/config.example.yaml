@@ -104,12 +104,13 @@ charge_plan: {}   # see app/charge_planner.py -- schema reference below
 # (must be a `writable: true` register, min/max still enforced from the
 # register map same as any other write) at midnight (usage_ah is an
 # ESTIMATE, the same weekday/weekend gap measured on the most recent
-# comparable day) and again at each of recompute_times (usage_ah becomes
-# the ACTUAL Ah drawn so far today, and the solar forecast is re-fetched
-# fresh rather than reusing the last hourly cache each time) -- see the
-# module docstring for the exact formula. Runs server-side, same validated
-# write path (and same arm-lock bypass, for the same reason) as
-# automations.
+# comparable day) and again at each of recompute_times (usage_ah drops to
+# 0 -- by then usage_window has already happened and its effect is
+# already reflected in the live battery state, so counting it again would
+# double it; the solar forecast is what gets re-fetched fresh at each
+# recompute, rather than reusing the last hourly cache) -- see the module
+# docstring for the exact formula. Runs server-side, same validated write
+# path (and same arm-lock bypass, for the same reason) as automations.
 #
 # charge_plan:
 #   enabled: true

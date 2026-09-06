@@ -27,12 +27,15 @@ Run by app/poller.py's Runner (see _charge_plan_loop there): once at
 midnight, with an ESTIMATED usage_ah (the same weekday/weekend gap from
 the most recent comparable day, via app/influx_query.py) and a same-day
 forecast; then again at each of `recompute_times` (10:00/11:00/12:00/13:00
-in the worked example), with usage_ah replaced by the ACTUAL Ah drawn so
-far today (now measurable) and a freshly-fetched forecast for just the
-remaining window each time -- so an early over/under-estimate corrects
-itself through the window rather than locking in whatever the first
-recompute produced. Everything here is a pure function -- no I/O, no
-clock reads -- so the arithmetic can be tested and reasoned about on its
+in the worked example), with a freshly-fetched forecast for just the
+remaining window each time -- so an early over/under-estimate in the
+SOLAR side corrects itself through the window. usage_ah itself drops to
+0 at every recompute, deliberately -- by then the usage_window has
+already happened, and its effect is already baked into remaining_ah (a
+real measurement), so adding it again would double-count that exact
+drain on top of the deficit that already reflects it. Everything here is
+a pure function -- no I/O, no clock reads -- so the arithmetic can be
+tested and reasoned about on its
 own; poller.py's job is only to gather the inputs and call compute().
 """
 

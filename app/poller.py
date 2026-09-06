@@ -1174,28 +1174,31 @@ class Runner:
             except asyncio.TimeoutError:
                 pass
 
-    async def _charge_plan_usage_ah(self, cfg: dict, kind: str, today: date, zone: ZoneInfo,
-                                     holidays: set[date], use_actual: bool, remaining_ah: float) -> tuple[float, str | None]:
-        """usage_ah + which day it came from, for ONE day-kind. `use_actual`
-        is only meaningful when `kind` is today's own actual kind and the
-        current anchor is one of the recompute_times -- there is no
-        "actual today" for the OTHER kind, since today isn't that kind, so
-        it always falls back to the historical estimate regardless of
-        `use_actual`."""
+    async def _charge_plan_usage_ah(self, cfg: dict, kind: str, slot: str, today: date,
+                                     zone: ZoneInfo, holidays: set[date]) -> tuple[float, str | None]:
+        """usage_ah (the protected usage_window's Ah draw) + which day the
+        estimate came from, for ONE day-kind -- only ever an ESTIMATE from
+        the most recent comparable day, and only for the midnight slot.
+
+        Once we're at any recompute anchor, usage_window has already
+        happened -- its effect is already baked into the live remaining_ah
+        (a real measurement, not a projection), so adding it again here
+        would double-count that exact drain on top of the deficit that
+        already reflects it. There is deliberately no "actual today"
+        branch any more: an earlier version measured the actual Ah drawn
+        06:00-10:00 today and added THAT into the recompute's needed_ah,
+        which silently double-counted it every time (deficit_ah, computed
+        from the post-drain remaining_ah, already accounts for the exact
+        same Ah). The fix is simply not adding this term back in once
+        we're past the window, for either day-kind."""
+        if slot == "recompute":
+            return 0.0, None
         uw = cfg.get("usage_window") or ["06:00", "10:00"]
         u_start, u_end = charge_planner.parse_hhmm(uw[0]), charge_planner.parse_hhmm(uw[1])
         ic = self.influx_cfg
         if not ic.get("token"):
             return 0.0, None
         try:
-            if use_actual and kind == automation.day_kind(today, holidays):
-                ah_start = await influx_query.value_near(
-                    self._http, ic["url"], ic["token"], ic["org"], ic["bucket"],
-                    "bank", {"role": "bank"}, "remaining_ah",
-                    datetime.combine(today, u_start, zone))
-                if ah_start is not None:
-                    return max(0.0, ah_start - remaining_ah), str(today)
-                return 0.0, None
             src_day = charge_planner.previous_day_of_kind(today, kind, holidays)
             if src_day is None:
                 return 0.0, None
@@ -1272,7 +1275,7 @@ class Runner:
             windows_k = charge_planner.windows_for_kind(cfg.get("windows") or {}, kind)
             hours_remaining = charge_planner.hours_remaining_from(windows_k, from_t)
             usage_ah, usage_source = await self._charge_plan_usage_ah(
-                cfg, kind, today, zone, holidays, use_actual=(slot == "recompute"), remaining_ah=remaining_ah)
+                cfg, kind, slot, today, zone, holidays)
             solar_kwh = 0.0
             if fresult:
                 solar_kwh = charge_planner.solar_kwh_for_windows(
@@ -1284,8 +1287,7 @@ class Runner:
                 min_a=cfg.get("min_a", 0), max_a=cfg.get("max_a", 45),
                 baseline_load_w=cfg.get("baseline_load_w") or 0.0,
             )
-            by_kind[kind] = dict(breakdown, usage_source_date=usage_source,
-                                  usage_is_actual=(slot == "recompute" and kind == today_kind))
+            by_kind[kind] = dict(breakdown, usage_source_date=usage_source)
 
         result: dict = {}
         ok = None
