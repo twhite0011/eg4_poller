@@ -1154,8 +1154,21 @@ class Runner:
         fetch or same-day-as-fallback needed.
         """
         CHECK_S = 60
+        # Right after a restart (e.g. the config-save restart triggered by
+        # changing a charge_plan value on the Config page), the very first
+        # tick almost always bails out of _run_charge_plan early -- the
+        # battery/inverter polls haven't landed their first reading yet, so
+        # "bank Ah not available" -- and publishes nothing at all. Without
+        # this, the retained MQTT topic just sits on its stale pre-restart
+        # value for up to a full CHECK_S (60s), which is what made "the
+        # settings page takes 60 seconds to update" visible. Once ANY tick
+        # since this loop started has actually published, fall back to the
+        # normal 60s cadence -- this is purely about the first-published-
+        # value latency after a (re)start, not about polling faster forever.
+        FAST_RETRY_S = 5
         ran_today_date: date | None = None
         ran_anchors: set[str] = set()
+        published_since_start = False
 
         while not self._stop.is_set():
             cfg = self.charge_plan_cfg
@@ -1195,22 +1208,34 @@ class Runner:
                         from_t = charge_planner.parse_hhmm(current)
                         write = bool(cfg.get("enabled")) and current not in ran_anchors
 
-                    applied = await self._run_charge_plan(mqtt, cfg, slot, plan_date, zone, holidays, from_t, write)
+                    published, applied = await self._run_charge_plan(
+                        mqtt, cfg, slot, plan_date, zone, holidays, from_t, write)
+                    if published:
+                        published_since_start = True
                     # Only consume the anchor on a CONFIRMED successful
                     # write -- same retry-until-it-works behavior
                     # _automation_loop already has. A run that bailed out
                     # early (no bank data yet, right after a restart; no
                     # device found) or a write that reached the register
-                    # but failed there returns False, so the very next
-                    # tick tries this same anchor again rather than
+                    # but failed there returns applied=False, so the very
+                    # next tick tries this same anchor again rather than
                     # silently skipping it for the rest of the day.
                     if applied and current is not None:
                         ran_anchors.add(current)
                 except Exception as e:
                     LOG.warning("charge_plan: %s", e)
+            else:
+                # Not configured -- nothing to fast-retry towards, so don't
+                # spin at FAST_RETRY_S forever; treat this like "published".
+                published_since_start = True
 
+            # Fast-retry only while nothing has published yet this process
+            # lifetime (see FAST_RETRY_S above) -- once something has, fall
+            # back to the normal cadence rather than looping every 5s
+            # forever for no reason.
+            interval = CHECK_S if published_since_start else FAST_RETRY_S
             try:
-                await asyncio.wait_for(self._stop.wait(), timeout=CHECK_S)
+                await asyncio.wait_for(self._stop.wait(), timeout=interval)
                 break
             except asyncio.TimeoutError:
                 pass
@@ -1256,7 +1281,7 @@ class Runner:
         return 0.0, None
 
     async def _run_charge_plan(self, mqtt, cfg: dict, slot: str, today: date,
-                                zone: ZoneInfo, holidays: set[date], from_t, write: bool) -> bool:
+                                zone: ZoneInfo, holidays: set[date], from_t, write: bool) -> tuple[bool, bool]:
         """One planner tick -- computes the FULL breakdown for BOTH day
         kinds (weekday and weekend_or_holiday), not just today's, so the
         Config page's preview can show "what would this look like on a
@@ -1289,24 +1314,35 @@ class Runner:
         real write fetches fresh, since that's the one moment per slot
         where the freshest possible number actually matters.
 
-        Returns whether a write was actually CONFIRMED successful --
-        False for a preview, for a bailed-out run (no device, no bank
-        data yet), or for a write that reached the register but was
-        rejected there. The caller (_charge_plan_loop) uses this, not the
-        `write` it was asked to attempt, to decide whether this anchor is
-        done for the day -- a transient failure right after a restart
-        must not permanently skip today's write the way trusting the
-        input `write` flag alone would.
+        Returns (published, applied):
+          - `published` is whether this tick got far enough to compute and
+            publish a breakdown at all -- False only for a bailed-out run
+            (no device, no bank data yet, most commonly right after a
+            restart before the first battery poll completes). The loop
+            uses this to retry FAST (a few seconds) rather than wait out
+            the normal CHECK_S until the page shows anything current --
+            otherwise a page reload right after a restart (e.g. right
+            after saving a config change) can sit on a stale retained
+            value for up to a full CHECK_S for no reason other than poor
+            luck on timing.
+          - `applied` is whether a write was actually CONFIRMED successful
+            -- False for a preview, for a bailed-out run, or for a write
+            that reached the register but was rejected there. The loop
+            uses this (not the `write` it was asked to attempt) to decide
+            whether this anchor is done for the day -- a transient
+            failure right after a restart must not permanently skip
+            today's write the way trusting the input `write` flag alone
+            would.
         """
         dev = next((d for d in self.devices if d.name == cfg.get("device")), None)
         if dev is None or not hasattr(dev, "write_holding"):
             LOG.warning("charge_plan: device %r not found or not writable", cfg.get("device"))
-            return False
+            return False, False
 
         bank = derive.bank_join(self.derive_state)
         if not bank or "remaining_ah" not in bank["fields"] or "nominal_ah" not in bank["fields"]:
             LOG.warning("charge_plan: bank Ah not available yet -- skipping this run, will retry")
-            return False
+            return False, False
         remaining_ah = bank["fields"]["remaining_ah"]
         nominal_ah = bank["fields"]["nominal_ah"]
 
@@ -1400,7 +1436,7 @@ class Runner:
                                         "tags": {"role": "charge_plan", "slot": slot, "kind": today_kind},
                                         "fields": {k: v for k, v in today_breakdown.items() if k != "usage_source_date"},
                                         "timestamp": payload["ts"]}])
-        return ok is True
+        return True, (ok is True)
 
 
 def _sha(path: str) -> str:
