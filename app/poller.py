@@ -765,6 +765,8 @@ class Runner:
                         groups: dict[float, list[InverterDevice]] = {}
                         for dev in self.devices:
                             groups.setdefault(self.intervals[dev.name], []).append(dev)
+                        LOG.warning("poll groups: %r",
+                                    {k: [d.name for d in v] for k, v in groups.items()})
                         coros = [self._loop(mqtt, interval, devs) for interval, devs in groups.items()]
                         coros.append(self._commands(mqtt))
                         coros.append(self._forecast_loop(mqtt))
