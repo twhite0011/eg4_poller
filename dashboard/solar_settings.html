@@ -487,8 +487,8 @@ function chargePlanKindBlock(b, kind, isToday, cp){
     <div class="calc">
       <div>Bank: ${b.remaining_ah} / ${b.nominal_ah} Ah &rarr; deficit ${b.deficit_ah} Ah</div>
       <div>+ usage: ${b.usage_ah} Ah ${usageNote}</div>
-      <div>&minus; solar forecast: ${b.solar_ah_gross} Ah gross (${b.solar_kwh} kWh &divide; ${b.nominal_voltage_v} V)</div>
-      <div style="padding-left:1em">&minus; ${b.baseline_ah} Ah baseline load (${b.baseline_load_w} W &times; ${b.solar_hours} daylight h) = ${b.solar_ah} Ah net</div>
+      <div>&minus; solar (net of baseline load): ${b.solar_ah} Ah</div>
+      <div style="padding-left:1em">gross ${b.solar_ah_gross} Ah (${b.solar_kwh} kWh &divide; ${b.nominal_voltage_v} V) &minus; baseline ${b.baseline_ah} Ah (${b.baseline_load_w} W &times; ${b.solar_hours} daylight h)</div>
       <div>= needed ${b.needed_ah} Ah &divide; ${b.hours_remaining} h remaining = ${b.raw_a} A</div>
       <div>clamped to [${b.min_a}, ${b.max_a}] A &rarr; <b>${b.applied_a} A</b></div>
       <div style="margin-top:4px">${write}</div>
