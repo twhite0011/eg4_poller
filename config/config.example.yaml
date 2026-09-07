@@ -127,7 +127,12 @@ charge_plan: {}   # see app/charge_planner.py -- schema reference below
 #                             # always overestimates solar's contribution to
 #                             # charging (the forecast is gross production,
 #                             # not what's left over) and undercharges by
-#                             # exactly that gap. 0 disables the correction.
+#                             # exactly that gap. Applied over DAYLIGHT
+#                             # hours only (see solar_hours_for_windows),
+#                             # not the whole window -- a window commonly
+#                             # spans nighttime hours with no solar for
+#                             # this load to have come from. 0 disables
+#                             # the correction.
 #   windows:                 # the off-peak schedule itself, in ONE place --
 #     weekday: [["00:00","06:00"], ["10:00","14:00"]]
 #     weekend_or_holiday: [["00:00","14:00"]]

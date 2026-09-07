@@ -1330,9 +1330,11 @@ class Runner:
             hours_remaining = charge_planner.hours_remaining_from(windows_k, from_t)
             usage_ah, usage_source = await self._charge_plan_usage_ah(
                 cfg, kind, slot, today, zone, holidays)
-            solar_kwh = 0.0
+            solar_kwh, solar_hours = 0.0, 0.0
             if fresult:
                 solar_kwh = charge_planner.solar_kwh_for_windows(
+                    fresult["series"], today, windows_k, from_t, zone)
+                solar_hours = charge_planner.solar_hours_for_windows(
                     fresult["series"], today, windows_k, from_t, zone)
             breakdown = charge_planner.compute(
                 remaining_ah=remaining_ah, nominal_ah=nominal_ah, usage_ah=usage_ah,
@@ -1340,6 +1342,7 @@ class Runner:
                 hours_remaining=hours_remaining,
                 min_a=cfg.get("min_a", 0), max_a=cfg.get("max_a", 45),
                 baseline_load_w=cfg.get("baseline_load_w") or 0.0,
+                solar_hours=solar_hours,
             )
             by_kind[kind] = dict(breakdown, usage_source_date=usage_source)
 

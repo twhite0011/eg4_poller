@@ -13,8 +13,8 @@ The formula (worked out by hand first, this just automates it):
                                                      to Ah; baseline_load_ah:
                                                      the inverter/house's own
                                                      steady draw over the
-                                                     same hours, served from
-                                                     that solar FIRST -- see
+                                                     DAYLIGHT hours only, not
+                                                     the whole window -- see
                                                      compute()'s docstring)
     needed_ah   = deficit_ah + usage_ah - solar_ah  (usage: expected/actual
                                                       draw in the protected
@@ -120,9 +120,39 @@ def solar_kwh_for_windows(series: list[dict], today: date, windows_today: list[t
     return round(total, 4)
 
 
+def solar_hours_for_windows(series: list[dict], today: date, windows_today: list[tuple[dtime, dtime]],
+                             from_t: dtime, zone: tzinfo_t) -> float:
+    """Count of hours in `series` with nonzero forecast production (w > 0
+    -- forecast.py's own GTI_FLOOR already zeroes out negligible low-sun
+    hours, so this is "hours the model considers daylight", not literally
+    any nonzero float) that fall within today's charge windows, clipped to
+    at/after from_t -- same window-clipping as solar_kwh_for_windows,
+    counting hours instead of summing kWh.
+
+    This is what baseline_load_w gets multiplied by in compute(), NOT
+    hours_remaining -- a charge window commonly spans nighttime hours
+    (00:00-06:00, or a weekend's full 00:00-14:00) where solar produces
+    nothing at all, and the inverter's baseline draw during those hours
+    obviously didn't come from solar it never had. Scaling the baseline
+    subtraction by the full window duration over-subtracts by roughly the
+    ratio of nighttime to daylight hours in that window -- on a 14-hour
+    weekend window with ~7 daylight hours, that's 2x too much, wiping out
+    most or all of the solar credit instead of just the amount solar
+    actually would have covered for that draw."""
+    count = 0
+    for start, end in windows_today:
+        s = max(start, from_t)
+        if end <= s:
+            continue
+        s_dt, e_dt = datetime.combine(today, s, zone), datetime.combine(today, end, zone)
+        count += sum(1 for p in series if s_dt <= p["dt"] < e_dt and p["w"] > 0)
+    return count
+
+
 def compute(remaining_ah: float, nominal_ah: float, usage_ah: float, solar_kwh: float,
             nominal_voltage_v: float, hours_remaining: float,
-            min_a: float, max_a: float, baseline_load_w: float = 0.0) -> dict:
+            min_a: float, max_a: float, baseline_load_w: float = 0.0,
+            solar_hours: float = 0.0) -> dict:
     """The formula, plus every intermediate value -- returned, not just
     logged, so the caller (poller.py) can publish the full breakdown for
     the settings page to display verbatim. A user who can see
@@ -136,15 +166,23 @@ def compute(remaining_ah: float, nominal_ah: float, usage_ah: float, solar_kwh: 
     forecast is gross PV production, not what's left over for charging, so
     without this correction the plan always overestimates solar's
     contribution and undercharges by exactly that gap. Subtracted as Ah
-    over `hours_remaining` (same conversion as solar_kwh's own), floored
-    at 0 -- a baseline load bigger than the forecast solar just means
-    solar contributes nothing to charging this window, not a negative
+    over `solar_hours` -- the count of hours solar actually forecasts
+    nonzero production (see charge_planner.solar_hours_for_windows), NOT
+    hours_remaining. A charge window commonly spans nighttime hours where
+    solar produces nothing at all; the baseline draw during THOSE hours
+    obviously didn't come from solar it never had, so scaling by the full
+    window duration over-subtracts by roughly the night/day ratio of that
+    window -- badly enough on a 14-hour weekend window with ~7 daylight
+    hours to wipe out most or all of the solar credit rather than just the
+    portion solar would actually have covered. Floored at 0 either way --
+    a baseline load bigger than the forecast solar just means solar
+    contributes nothing to charging this window, not a negative
     contribution (that shortfall already shows up through usage_ah, which
     is measured Ah drawn from the battery, not derived from this load
     figure)."""
     deficit_ah = max(0.0, nominal_ah - remaining_ah)
     solar_ah_gross = (solar_kwh * 1000 / nominal_voltage_v) if nominal_voltage_v else 0.0
-    baseline_ah = ((baseline_load_w * hours_remaining) / nominal_voltage_v) if nominal_voltage_v else 0.0
+    baseline_ah = ((baseline_load_w * solar_hours) / nominal_voltage_v) if nominal_voltage_v else 0.0
     solar_ah = max(0.0, solar_ah_gross - baseline_ah)
     needed_ah = deficit_ah + usage_ah - solar_ah
     raw_a = needed_ah / hours_remaining if hours_remaining > 0 else 0.0
@@ -164,6 +202,7 @@ def compute(remaining_ah: float, nominal_ah: float, usage_ah: float, solar_kwh: 
         "solar_kwh": round(solar_kwh, 3),
         "nominal_voltage_v": nominal_voltage_v,
         "baseline_load_w": baseline_load_w,
+        "solar_hours": solar_hours,
         "solar_ah_gross": round(solar_ah_gross, 2),
         "baseline_ah": round(baseline_ah, 2),
         "solar_ah": round(solar_ah, 2),
