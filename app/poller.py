@@ -1205,7 +1205,17 @@ class Runner:
                         current = max((a for a in anchors if charge_planner.parse_hhmm(a) <= now.time()),
                                       key=charge_planner.parse_hhmm)
                         slot = "midnight" if current == "00:00" else "recompute"
-                        from_t = charge_planner.parse_hhmm(current)
+                        # Hours/solar remaining count down continuously from
+                        # the ACTUAL clock, not from whichever anchor is
+                        # "current" -- the anchor only gates usage_ah (via
+                        # slot, above) and how often a write is allowed
+                        # (below); freezing from_t at the anchor made the
+                        # preview's "hours remaining" (and the solar window
+                        # it clips to) sit fixed at the full window duration
+                        # for however long until the NEXT anchor, instead of
+                        # reflecting how much of today's window has already
+                        # gone by.
+                        from_t = now.time()
                         write = bool(cfg.get("enabled")) and current not in ran_anchors
 
                     published, applied = await self._run_charge_plan(
@@ -1299,13 +1309,17 @@ class Runner:
         leaving it to be inferred. Every "today"/"today_kind" reference
         below means the PLAN date throughout, not literally today.
 
-        `from_t` is the
-        clock time this run is FROM: 00:00 for the midnight slot (every
-        off-peak window counts in full), or whichever charge_plan.
-        recompute_times entry is the current anchor for the recompute slot
-        (only the portion of today's windows at/after that time counts,
-        for both hours and forecast solar) -- the same for both kinds,
-        since it's a function of clock time, not day type.
+        `from_t` is the clock time this run is FROM -- only the portion of
+        today's windows at/after that time counts, for both hours_remaining
+        and the forecast solar clip, the same for both kinds since it's a
+        function of clock time, not day type. This is the ACTUAL current
+        time-of-day for an in-progress plan_date (so hours/solar remaining
+        count down continuously between anchors, not just at each one), or
+        00:00 for a next-day preview (plan_date hasn't started yet, so
+        "now" doesn't apply -- see _charge_plan_loop). NOT the same as the
+        anchor slot is keyed on below -- slot/usage_ah and the write
+        throttle are still governed by the discrete recompute schedule,
+        only hours/solar tracking real time.
 
         A preview run (write=False) reuses the last fetched forecast
         (self._last_forecast, refreshed every FORECAST_INTERVAL_S by
