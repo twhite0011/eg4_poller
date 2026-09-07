@@ -647,6 +647,39 @@ class InverterDevice:
 
 
 # ----------------------------------------------------------------------------
+# charge_plan anchor persistence
+# ----------------------------------------------------------------------------
+
+# Which of today's charge_plan anchors (00:00, each recompute_times entry)
+# have already produced a confirmed write -- survives a process restart, so
+# saving an unrelated change on the Config page (which restarts the whole
+# process to apply it) does not re-fire an anchor that already ran earlier
+# today. Without this, _charge_plan_loop's in-memory ran_anchors reset to
+# empty on every restart, and the anchor <= now.time() the moment bank data
+# came back would look un-run and get written all over again -- a spurious
+# 1 A nudge on every unrelated save, not because the plan changed but purely
+# because the process happened to restart.
+CHARGE_PLAN_STATE_PATH = os.environ.get("CHARGE_PLAN_STATE", "/data/charge_plan_state.json")
+
+
+def _load_charge_plan_anchors() -> tuple[date | None, set[str]]:
+    try:
+        with open(CHARGE_PLAN_STATE_PATH) as f:
+            d = json.load(f)
+        return date.fromisoformat(d["date"]), set(d.get("ran_anchors") or [])
+    except Exception:
+        return None, set()   # missing/corrupt/first-ever-boot -- start clean
+
+
+def _save_charge_plan_anchors(today: date, ran_anchors: set[str]) -> None:
+    try:
+        with open(CHARGE_PLAN_STATE_PATH, "w") as f:
+            json.dump({"date": today.isoformat(), "ran_anchors": sorted(ran_anchors)}, f)
+    except Exception as e:
+        LOG.warning("charge_plan: failed to persist anchor state: %s", e)
+
+
+# ----------------------------------------------------------------------------
 # Runner
 # ----------------------------------------------------------------------------
 
@@ -1122,7 +1155,13 @@ class Runner:
         right now, not just after it has actually run once. The ACTUAL
         write only happens once per ANCHOR per day (see below) and only
         when enabled -- poll-based like _automation_loop above, so a
-        restart near any anchor doesn't miss that write.
+        restart near any anchor doesn't miss that write. Which anchors
+        have already run today is persisted to disk (see
+        _load_charge_plan_anchors), not just held in memory -- otherwise
+        every restart (including the one an unrelated Config-page save
+        triggers) would forget it already ran and immediately redo
+        whichever anchor is current, nudging the register for no reason
+        related to the plan itself.
 
         An "anchor" is a clock time the plan re-evaluates at: always 00:00
         (the estimate), plus every time in charge_plan.recompute_times
@@ -1168,8 +1207,9 @@ class Runner:
         # normal 60s cadence -- this is purely about the first-published-
         # value latency after a (re)start, not about polling faster forever.
         FAST_RETRY_S = 5
-        ran_today_date: date | None = None
-        ran_anchors: set[str] = set()
+        # Restored from disk, not reset to empty -- see
+        # _load_charge_plan_anchors's comment above for why.
+        ran_today_date, ran_anchors = _load_charge_plan_anchors()
         published_since_start = False
 
         while not self._stop.is_set():
@@ -1184,6 +1224,7 @@ class Runner:
 
                     if ran_today_date != today:
                         ran_today_date, ran_anchors = today, set()
+                        _save_charge_plan_anchors(ran_today_date, ran_anchors)
 
                     today_kind = automation.day_kind(today, holidays)
                     todays_windows = charge_planner.windows_for_kind(cfg.get("windows") or {}, today_kind)
@@ -1234,6 +1275,7 @@ class Runner:
                     # silently skipping it for the rest of the day.
                     if applied and current is not None:
                         ran_anchors.add(current)
+                        _save_charge_plan_anchors(today, ran_anchors)
                 except Exception as e:
                     LOG.warning("charge_plan: %s", e)
             else:
