@@ -1341,7 +1341,10 @@ class Runner:
 
         bank = derive.bank_join(self.derive_state)
         if not bank or "remaining_ah" not in bank["fields"] or "nominal_ah" not in bank["fields"]:
-            LOG.warning("charge_plan: bank Ah not available yet -- skipping this run, will retry")
+            packs = [(name, p["tick_ts"], sorted(p["fields"].keys()))
+                     for name, p in self.derive_state._last.items() if p["tags"].get("role") == "battery"]
+            LOG.warning("charge_plan: bank Ah not available yet -- skipping this run, will retry (bank=%r packs=%r)",
+                        bank, packs)
             return False, False
         remaining_ah = bank["fields"]["remaining_ah"]
         nominal_ah = bank["fields"]["nominal_ah"]
