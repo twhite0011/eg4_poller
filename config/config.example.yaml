@@ -131,6 +131,15 @@ charge_plan: {}   # see app/charge_planner.py -- schema reference below
 #   windows:                 # the off-peak schedule itself, in ONE place --
 #     weekday: [["00:00","06:00"], ["10:00","14:00"]]
 #     weekend_or_holiday: [["00:00","14:00"]]
+#     # The weekday gap (06:00-10:00, matching usage_window below) means
+#     # solar_kwh_for_windows() doesn't credit any solar forecast for that
+#     # stretch toward the charge plan -- it assumes production during the
+#     # protected-reserve window goes straight to load, not the battery, so
+#     # counting it as "available to reduce grid charging" would double-
+#     # credit it. That's a safe bet on a smaller array where production
+#     # rarely exceeds load; a much larger array could see genuine surplus
+#     # during this gap that this design currently never credits anywhere.
+#     # If that ever stops being true, this is the assumption to revisit.
 #   usage_window: ["06:00", "10:00"]   # the protected/measured morning gap
 #   recompute_times: ["10:00", "11:00", "12:00", "13:00"]
 #     # each >= usage_window's end -- re-evaluates hourly through the
