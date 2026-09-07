@@ -976,12 +976,27 @@ class Runner:
                 if isinstance(r, Exception):
                     raise r
 
+            # Bank aggregation AFTER the whole group has landed, not from
+            # inside each device's own poll_and_publish -- calling it there
+            # meant whichever pack finished first (usually lls_1, the
+            # fastest read) joined against the OTHER packs' state from the
+            # tick before, since they hadn't updated yet. That 5s-stale
+            # partial join (2 of 3 packs, wrong Ah total) got published just
+            # as validly as the correct one moments later, and since
+            # _run_charge_plan's own bank_join() call could land on either,
+            # the charge plan's "Bank: X / Y Ah" occasionally showed only
+            # two packs' worth. Every device in this tick has now committed
+            # to derive_state, so this is the first point where a join is
+            # guaranteed to see the full group, not a partial one.
+            await self._publish_bank(mqtt)
+
     async def _derive_and_publish(self, mqtt, envelope: dict):
-        """PV correction, energy integration, cell math, bank aggregation --
-        everything poller.py deliberately does not compute at the point of
-        reading a register. See derive.py. Publishes energy/derived/<device>
-        (and energy/derived/bank, if this poll completed a fresh pair of
-        packs) and writes the same points to InfluxDB."""
+        """PV correction, energy integration, cell math -- everything
+        poller.py deliberately does not compute at the point of reading a
+        register. See derive.py. Publishes energy/derived/<device> and
+        writes the same points to InfluxDB. Bank aggregation is NOT done
+        here -- see _loop's call to _publish_bank, once per tick after
+        every device in the group has landed, not per-device from here."""
         try:
             out = derive.transform(self.derive_state, envelope)
         except Exception as e:
@@ -1008,16 +1023,21 @@ class Runner:
                             "fields": out["cell_fields"], "timestamp": out["tick_ts"]})
         await self._write_influx(points)
 
+    async def _publish_bank(self, mqtt):
+        """derive.bank_join(), published once per poll tick -- see _loop's
+        call site for why this can't live inside _derive_and_publish (called
+        once per DEVICE, mid-tick) without racing its own inputs."""
         bank = derive.bank_join(self.derive_state)
-        if bank is not None:
-            bank_topic = f"{self.base_topic}/derived/bank"
-            bank_payload = dict(bank["fields"], tick_ts=bank["tick_ts"])
-            try:
-                await mqtt.publish(bank_topic, json.dumps(bank_payload, separators=(",", ":")), qos=0, retain=False)
-            except Exception as e:
-                LOG.warning("bank publish failed: %s", e)
-            await self._write_influx([{"measurement": "bank", "tags": bank["tags"],
-                                        "fields": bank["fields"], "timestamp": bank["tick_ts"]}])
+        if bank is None:
+            return
+        bank_topic = f"{self.base_topic}/derived/bank"
+        bank_payload = dict(bank["fields"], tick_ts=bank["tick_ts"])
+        try:
+            await mqtt.publish(bank_topic, json.dumps(bank_payload, separators=(",", ":")), qos=0, retain=False)
+        except Exception as e:
+            LOG.warning("bank publish failed: %s", e)
+        await self._write_influx([{"measurement": "bank", "tags": bank["tags"],
+                                    "fields": bank["fields"], "timestamp": bank["tick_ts"]}])
 
     async def _write_influx(self, points: list[dict]):
         if not self.influx_cfg.get("token"):
