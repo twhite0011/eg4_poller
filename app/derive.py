@@ -310,14 +310,27 @@ def last_value(state: DeriveState, device: str, key: str) -> Any | None:
 
 def bank_join(state: DeriveState) -> dict | None:
     """Aggregate every battery pack whose tick_ts is within MAX_SKEW_S of
-    the newest. Called once per tick, after every device's transform()."""
+    the newest. Called once per tick, after every device's transform().
+
+    Requires EVERY pack this state has ever seen to be fresh -- not just
+    "at least 2" -- ported from the original Node-RED flow's 02_bank_join
+    (node_red_flow/flows.json), which used to accept any 2-of-N as good
+    enough and got bitten by it: the packs' state updates land a few
+    hundred ms apart even on a shared tick, so requiring only 2 let this
+    publish a PARTIAL sum the instant any two agreed, then republish the
+    correct full sum a moment later once the rest caught up -- a phantom
+    oscillation that was never a real change, just two different subsets
+    of the same tick. Requiring the full set closes that; the cost is an
+    honest "no update" during a brief startup window (before every pack's
+    first-ever reading) or while a pack is genuinely offline, rather than
+    a silently wrong sum missing a pack."""
     packs = [p for p in state._last.values() if p["tags"].get("role") == "battery"]
     if len(packs) < 2:
         return None
 
     newest = max(p["tick_ts"] for p in packs)
     fresh = [p for p in packs if newest - p["tick_ts"] <= MAX_SKEW_S]
-    if len(fresh) < 2:
+    if len(fresh) < len(packs):
         return None
 
     def total(f):
