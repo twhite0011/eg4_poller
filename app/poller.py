@@ -722,6 +722,10 @@ class Runner:
         # a forecast is only ever refetched every FORECAST_INTERVAL_S (15
         # min) anyway. None until the first fetch completes after startup.
         self._last_forecast: dict | None = None
+        # Last derive.bank_join() result, set at the end of each _loop
+        # iteration by _publish_bank -- see _run_charge_plan's comment on
+        # why it reads this instead of calling bank_join() itself.
+        self._last_bank: dict | None = None
 
         seen_ports: dict[str, str] = {}
         for dev_cfg in devices_cfg:
@@ -1024,10 +1028,34 @@ class Runner:
         await self._write_influx(points)
 
     async def _publish_bank(self, mqtt):
-        """derive.bank_join(), published once per poll tick -- see _loop's
-        call site for why this can't live inside _derive_and_publish (called
-        once per DEVICE, mid-tick) without racing its own inputs."""
+        """derive.bank_join(), computed and published once per poll tick --
+        see _loop's call site for why this can't live inside
+        _derive_and_publish (called once per DEVICE, mid-tick) without
+        racing its own inputs.
+
+        Also caches the result to self._last_bank regardless of outcome
+        (including None) -- _run_charge_plan reads THAT instead of calling
+        bank_join() itself, for the same reason charge_plan_loop reads
+        self._last_forecast instead of re-fetching: this is the only call
+        site guaranteed to run after every device in the tick has actually
+        landed in derive_state, so it's the only bank_join() call that
+        can't catch a straddled, still-mid-update snapshot. A DIRECT call
+        from _run_charge_plan looked harmless (bank_join() is a plain
+        synchronous read) but wasn't -- charge_plan_loop's own timer runs
+        completely unsynchronized from the poll loop's, so occasionally it
+        would land in the ~100-200ms window where the fastest pack
+        (usually lls_1) had already updated for this cycle but the others
+        hadn't yet, seeing them still at the PREVIOUS cycle's tick_ts --
+        a full poll interval stale, past MAX_SKEW_S, so bank_join()
+        returned None even though nothing was actually wrong. Worse, once
+        that happened, the loop's post-restart FAST_RETRY_S (5s) cadence
+        matches this setup's own 5s poll interval closely enough that the
+        two timers could stay phase-locked for a long time -- the same bad
+        relative timing recurring tick after tick, not a one-off blip --
+        which is how an anchor could go unwritten for 90+ minutes straight
+        rather than just an occasional missed tick."""
         bank = derive.bank_join(self.derive_state)
+        self._last_bank = bank
         if bank is None:
             return
         bank_topic = f"{self.base_topic}/derived/bank"
@@ -1432,7 +1460,13 @@ class Runner:
             LOG.warning("charge_plan: device %r not found or not writable", cfg.get("device"))
             return False, False
 
-        bank = derive.bank_join(self.derive_state)
+        # Read the cache _publish_bank fills once per poll tick, NOT a
+        # fresh derive.bank_join(self.derive_state) call here -- see
+        # _publish_bank's docstring for why calling it directly from this
+        # unsynchronized timer could catch a straddled, still-mid-update
+        # snapshot and report "not available" for an extended stretch even
+        # though the poll loop's own view was fine the whole time.
+        bank = self._last_bank
         if not bank or "remaining_ah" not in bank["fields"] or "nominal_ah" not in bank["fields"]:
             packs = [(name, p["tick_ts"], sorted(p["fields"].keys()))
                      for name, p in self.derive_state._last.items() if p["tags"].get("role") == "battery"]
