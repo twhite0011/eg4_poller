@@ -1241,6 +1241,30 @@ class Runner:
         in the same fetch (Open-Meteo's response covers ~3 days ahead,
         see forecast.py's HOURS/forecast_days) -- no separate lookahead
         fetch or same-day-as-fallback needed.
+
+        A write fires ONLY on a live-observed anchor transition -- the
+        current anchor actually changing while this loop keeps running --
+        never as a startup catch-up. 00:00 is no longer implicitly
+        included either: charge_plan.recompute_times is now the complete,
+        user-controlled list of compute times (add "00:00" to it for a
+        midnight run). Before any of today's configured times has passed,
+        `current` is None and nothing writes -- see the None handling
+        below. _startup_baseline (captured once, the first tick of this
+        process) records whatever anchor was ALREADY current at boot, so
+        that anchor is never retroactively written just because the
+        process happened to start after it had already passed (e.g. the
+        restart a config save triggers landing a few minutes after an
+        anchor the new config just added, which was never really "hit"
+        live) -- the loop simply arms itself with that as a baseline and
+        waits for the NEXT genuine transition. ran_anchors (persisted
+        across restarts, see _load_charge_plan_anchors) is still what
+        allows retrying a transition that WAS live-observed but failed to
+        actually write (bank data not ready, register write rejected,
+        etc.) until it succeeds, without re-consuming it once it does --
+        the two mechanisms are complementary, not redundant: the baseline
+        guard is about never starting a write that was never triggered
+        live in the first place; ran_anchors is about finishing one that
+        was.
         """
         CHECK_S = 60
         # Right after a restart (e.g. the config-save restart triggered by
@@ -1259,6 +1283,13 @@ class Runner:
         # _load_charge_plan_anchors's comment above for why.
         ran_today_date, ran_anchors = _load_charge_plan_anchors()
         published_since_start = False
+        # Sentinel, not None -- None is `current`'s own legitimate "no
+        # anchor reached yet today" value, so it can't double as "not
+        # captured yet" here too. Captured exactly once, on this
+        # process's first tick that actually reaches the anchor
+        # computation below; never updated again after that.
+        startup_baseline = "__uncaptured__"
+        startup_baseline_date: date | None = None
 
         while not self._stop.is_set():
             cfg = self.charge_plan_cfg
@@ -1290,12 +1321,21 @@ class Runner:
                         plan_date = today
                         recompute_times = cfg.get("recompute_times") or (
                             [cfg["recompute_at"]] if cfg.get("recompute_at") else ["10:00"])
-                        anchors = sorted({"00:00", *recompute_times}, key=charge_planner.parse_hhmm)
-                        # Current anchor = the latest one at/before now --
-                        # 00:00 always qualifies, so this is never None.
-                        current = max((a for a in anchors if charge_planner.parse_hhmm(a) <= now.time()),
-                                      key=charge_planner.parse_hhmm)
+                        # 00:00 is NOT implicitly added -- recompute_times is
+                        # now the complete, user-controlled list of compute
+                        # times (add "00:00" to it explicitly for a midnight
+                        # run). Current anchor = the latest one at/before now,
+                        # or None if today's first one hasn't arrived yet.
+                        anchors = sorted(set(recompute_times), key=charge_planner.parse_hhmm)
+                        past = [a for a in anchors if charge_planner.parse_hhmm(a) <= now.time()]
+                        current = max(past, key=charge_planner.parse_hhmm) if past else None
                         slot = "midnight" if current == "00:00" else "recompute"
+
+                        # Arm the startup guard on this process's first real
+                        # tick -- whatever anchor is already current right
+                        # now must never be treated as a live transition.
+                        if startup_baseline == "__uncaptured__":
+                            startup_baseline, startup_baseline_date = current, today
                         # Hours/solar remaining count down continuously from
                         # the ACTUAL clock, not from whichever anchor is
                         # "current" -- the anchor only gates usage_ah (via
@@ -1307,7 +1347,16 @@ class Runner:
                         # reflecting how much of today's window has already
                         # gone by.
                         from_t = now.time()
-                        write = bool(cfg.get("enabled")) and current not in ran_anchors
+                        # None (no anchor reached yet today) never writes.
+                        # Nor does whatever anchor this process's startup
+                        # baseline already pinned as "already current at
+                        # boot, not a live transition" -- see the docstring
+                        # and the arming just above.
+                        is_startup_baseline = (current is not None
+                                                and today == startup_baseline_date
+                                                and current == startup_baseline)
+                        write = (current is not None and bool(cfg.get("enabled"))
+                                 and current not in ran_anchors and not is_startup_baseline)
 
                     published, applied = await self._run_charge_plan(
                         mqtt, cfg, slot, plan_date, zone, holidays, from_t, write)

@@ -209,12 +209,20 @@ input::placeholder{color:var(--dim);font-style:italic}
     <div class="field"><label>Protected-usage window start</label><div id="cpUsageStart"></div></div>
     <div class="field"><label>Protected-usage window end</label><div id="cpUsageEnd"></div></div>
   </div>
-  <div class="sub" style="margin:2px 0 6px">Recompute times -- re-evaluates with actual data at each, in case an earlier one over/under-estimated. Leave blank to use fewer than 4.</div>
+  <div class="sub" style="margin:2px 0 6px">
+    Compute times -- the plan writes ONLY at these, and only when the clock
+    actually reaches one live (never as a catch-up for a time that already
+    passed before a restart, e.g. right after saving this page). Add
+    "00:00" here for a midnight run -- it is not automatic. Leave the rest
+    blank to use fewer than 5; the ones after "00:00" re-evaluate with
+    actual data, in case an earlier one over/under-estimated.
+  </div>
   <div class="grid" style="margin-bottom:10px">
-    <div class="field"><label>Recompute 1</label><div id="cpRecompute0"></div></div>
-    <div class="field"><label>Recompute 2</label><div id="cpRecompute1"></div></div>
-    <div class="field"><label>Recompute 3</label><div id="cpRecompute2"></div></div>
-    <div class="field"><label>Recompute 4</label><div id="cpRecompute3"></div></div>
+    <div class="field"><label>Compute 1</label><div id="cpRecompute0"></div></div>
+    <div class="field"><label>Compute 2</label><div id="cpRecompute1"></div></div>
+    <div class="field"><label>Compute 3</label><div id="cpRecompute2"></div></div>
+    <div class="field"><label>Compute 4</label><div id="cpRecompute3"></div></div>
+    <div class="field"><label>Compute 5</label><div id="cpRecompute4"></div></div>
   </div>
   <div class="daytype">
     <h3>Weekday</h3>
@@ -375,10 +383,10 @@ const CP_DEFAULT = {
   windows: {weekday: [], weekend_or_holiday: []},
   window1_target_pct: {},
   usage_window: ["06:00", "10:00"],
-  recompute_times: ["10:00", "11:00", "12:00", "13:00"],
+  recompute_times: ["00:00", "10:00", "11:00", "12:00", "13:00"],
 };
 const CP_WINDOW_SLOTS = 2;
-const CP_RECOMPUTE_SLOTS = 4;
+const CP_RECOMPUTE_SLOTS = 5;
 
 let config = {site:{lat:null,lon:null,tz:"UTC",holidays:[]}, devices:[], automations:[]};
 let discovered = [];
