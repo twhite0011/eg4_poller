@@ -109,8 +109,14 @@ charge_plan: {}   # see app/charge_planner.py -- schema reference below
 # already reflected in the live battery state, so counting it again would
 # double it; the solar forecast is what gets re-fetched fresh at each
 # recompute, rather than reusing the last hourly cache) -- see the module
-# docstring for the exact formula. Runs server-side, same validated write
-# path (and same arm-lock bypass, for the same reason) as automations.
+# docstring for the exact formula. Between midnight and the window's end,
+# that estimate scales DOWN continuously as usage_window itself plays out
+# (see charge_planner.usage_fraction_remaining) -- e.g. thirty minutes
+# into a 06:00-10:00 window only 3.5 of the 4 hours' worth is still ahead
+# of us, so only 87.5% of the estimate still gets added on top of the
+# deficit; the recompute cut above is just where that ramp reaches 0.
+# Runs server-side, same validated write path (and same arm-lock bypass,
+# for the same reason) as automations.
 #
 # charge_plan:
 #   enabled: true

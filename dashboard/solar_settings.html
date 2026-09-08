@@ -467,12 +467,17 @@ function chargePlanKindBlock(b, kind, isToday, cp){
   // Only the midnight slot ever estimates this term -- once we're at any
   // recompute anchor, the usage window has already happened and its
   // effect is already baked into remaining_ah above, so it's correctly
-  // zero here rather than being counted twice.
+  // zero here rather than being counted twice. In between, it scales down
+  // continuously as the window itself plays out (usage_fraction < 1) --
+  // the elapsed portion is real drain already showing up in remaining_ah,
+  // same reasoning as the recompute cut, just gradual instead of a step.
   const usageNote = cp.slot === "recompute"
     ? "(already reflected in current battery state -- not double-counted)"
-    : b.usage_source_date
-      ? `(estimate, from ${b.usage_source_date})`
-      : "(no history yet -- treated as 0)";
+    : !b.usage_source_date
+      ? "(no history yet -- treated as 0)"
+      : b.usage_fraction >= 1
+        ? `(estimate, from ${b.usage_source_date})`
+        : `(${Math.round(b.usage_fraction * 100)}% of ${b.usage_ah_full} Ah estimate from ${b.usage_source_date} -- window in progress)`;
   let write = `<span style="color:var(--muted)">not applied here -- ${isToday ? "would be" : "hypothetical, not today"}</span>`;
   if (isToday){
     write = cp.mode !== "applied"

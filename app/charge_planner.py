@@ -82,6 +82,32 @@ def hours_remaining_from(windows_today: list[tuple[dtime, dtime]], from_t: dtime
     return total
 
 
+def usage_fraction_remaining(from_t: dtime, u_start: dtime, u_end: dtime) -> float:
+    """How much of usage_window's ESTIMATED draw is still ahead of
+    `from_t`, as a fraction of the full estimate -- 1.0 before the window
+    starts (none of it has happened yet, so the whole estimate still
+    applies), 0.0 at/after it ends (all of it has, real drain already
+    showing up in remaining_ah -- see the recompute-slot 0 case this
+    replaces at the window's exact end), linear in between.
+
+    Without this, usage_ah stayed the FULL estimate for the entire window
+    (e.g. still 33.82 Ah at 06:30, thirty minutes into a 06:00-10:00
+    window), double-weighting the portion that has already drained --
+    that portion is simultaneously counted here AND already reflected in
+    the live remaining_ah the deficit is computed from. Scaling it down
+    continuously as the window plays out keeps only the NOT-YET-HAPPENED
+    portion in the forecast term, the same principle recompute's hard cut
+    to 0 uses, just gradual instead of a single step at the window's end."""
+    if u_end <= u_start or from_t <= u_start:
+        return 1.0
+    if from_t >= u_end:
+        return 0.0
+    base = date(2000, 1, 1)
+    total = (datetime.combine(base, u_end) - datetime.combine(base, u_start)).total_seconds()
+    remaining = (datetime.combine(base, u_end) - datetime.combine(base, from_t)).total_seconds()
+    return remaining / total
+
+
 def previous_day_of_kind(today: date, kind: str, holidays: set[date], max_lookback: int = 14) -> date | None:
     """The most recent day before `today` that's the given kind (weekday or
     weekend_or_holiday) -- explicit `kind` rather than "same as today", so

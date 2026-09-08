@@ -1315,10 +1315,13 @@ class Runner:
                 pass
 
     async def _charge_plan_usage_ah(self, cfg: dict, kind: str, slot: str, today: date,
-                                     zone: ZoneInfo, holidays: set[date]) -> tuple[float, str | None]:
-        """usage_ah (the protected usage_window's Ah draw) + which day the
-        estimate came from, for ONE day-kind -- only ever an ESTIMATE from
-        the most recent comparable day, and only for the midnight slot.
+                                     zone: ZoneInfo, holidays: set[date],
+                                     from_t) -> tuple[float, str | None, float, float]:
+        """Returns (usage_ah, usage_source_date, usage_ah_full, usage_fraction)
+        -- usage_ah is always usage_ah_full * usage_fraction; the other two
+        are kept in the breakdown too so the UI can show the scaling, not
+        just the already-scaled result. Only ever an ESTIMATE from the most
+        recent comparable day, and only for the midnight slot.
 
         Once we're at any recompute anchor, usage_window has already
         happened -- its effect is already baked into the live remaining_ah
@@ -1330,18 +1333,27 @@ class Runner:
         which silently double-counted it every time (deficit_ah, computed
         from the post-drain remaining_ah, already accounts for the exact
         same Ah). The fix is simply not adding this term back in once
-        we're past the window, for either day-kind."""
+        we're past the window, for either day-kind.
+
+        Before the recompute cut fully zeroes it out, usage_ah is scaled
+        DOWN continuously as `from_t` moves through the window itself
+        (see charge_planner.usage_fraction_remaining) -- the portion of the
+        window already elapsed is real drain already showing up in
+        remaining_ah, same reasoning as the recompute cut, just gradual:
+        30 minutes into a 06:00-10:00 window, only 3.5 of the 4 hours'
+        worth of the estimate is still ahead of us, so only 87.5% of it
+        should still be added on top of the deficit."""
         if slot == "recompute":
-            return 0.0, None
+            return 0.0, None, 0.0, 0.0
         uw = cfg.get("usage_window") or ["06:00", "10:00"]
         u_start, u_end = charge_planner.parse_hhmm(uw[0]), charge_planner.parse_hhmm(uw[1])
         ic = self.influx_cfg
         if not ic.get("token"):
-            return 0.0, None
+            return 0.0, None, 0.0, 0.0
         try:
             src_day = charge_planner.previous_day_of_kind(today, kind, holidays)
             if src_day is None:
-                return 0.0, None
+                return 0.0, None, 0.0, 0.0
             ah_start = await influx_query.value_near(
                 self._http, ic["url"], ic["token"], ic["org"], ic["bucket"],
                 "bank", {"role": "bank"}, "remaining_ah", datetime.combine(src_day, u_start, zone))
@@ -1349,10 +1361,13 @@ class Runner:
                 self._http, ic["url"], ic["token"], ic["org"], ic["bucket"],
                 "bank", {"role": "bank"}, "remaining_ah", datetime.combine(src_day, u_end, zone))
             if ah_start is not None and ah_end is not None:
-                return max(0.0, ah_start - ah_end), str(src_day)
+                usage_ah_full = max(0.0, ah_start - ah_end)
+                fraction = charge_planner.usage_fraction_remaining(from_t, u_start, u_end)
+                return (round(usage_ah_full * fraction, 2), str(src_day),
+                        round(usage_ah_full, 2), round(fraction, 4))
         except Exception as e:
             LOG.warning("charge_plan: usage lookup failed for %s, treating as 0: %s", kind, e)
-        return 0.0, None
+        return 0.0, None, 0.0, 0.0
 
     async def _run_charge_plan(self, mqtt, cfg: dict, slot: str, today: date,
                                 zone: ZoneInfo, holidays: set[date], from_t, write: bool) -> tuple[bool, bool]:
@@ -1445,8 +1460,8 @@ class Runner:
         for kind in ("weekday", "weekend_or_holiday"):
             windows_k = charge_planner.windows_for_kind(cfg.get("windows") or {}, kind)
             hours_remaining = charge_planner.hours_remaining_from(windows_k, from_t)
-            usage_ah, usage_source = await self._charge_plan_usage_ah(
-                cfg, kind, slot, today, zone, holidays)
+            usage_ah, usage_source, usage_ah_full, usage_fraction = await self._charge_plan_usage_ah(
+                cfg, kind, slot, today, zone, holidays, from_t)
             solar_kwh, solar_hours = 0.0, 0.0
             if fresult:
                 solar_kwh = charge_planner.solar_kwh_for_windows(
@@ -1461,7 +1476,8 @@ class Runner:
                 baseline_load_w=cfg.get("baseline_load_w") or 0.0,
                 solar_hours=solar_hours,
             )
-            by_kind[kind] = dict(breakdown, usage_source_date=usage_source)
+            by_kind[kind] = dict(breakdown, usage_source_date=usage_source,
+                                  usage_ah_full=usage_ah_full, usage_fraction=usage_fraction)
 
         result: dict = {}
         ok = None
