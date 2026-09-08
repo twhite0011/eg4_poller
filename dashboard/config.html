@@ -225,6 +225,18 @@ input::placeholder{color:var(--dim);font-style:italic}
       <div class="field"><label>Window 2 start</label><div id="cpWdStart1"></div></div>
       <div class="field"><label>Window 2 end</label><div id="cpWdEnd1"></div></div>
     </div>
+    <div class="field" style="max-width:260px;margin-bottom:6px">
+      <label>Window 1 target % (optional)</label>
+      <input id="cpWdTargetPct" type="number" step="1" min="0" max="100" placeholder="e.g. 80">
+    </div>
+    <div class="sub" style="margin:0 0 10px">
+      When set, the midnight write charges Window 1 at whatever rate reaches
+      this % of nominal by Window 1's end -- instead of estimating the
+      protected-usage window's draw from the most recent comparable day,
+      which can be badly off if conditions changed (e.g. a mild day
+      underestimating a much hotter one's AC load). Leave blank to keep
+      using the estimate.
+    </div>
     <div id="cpCalcWeekday"></div>
   </div>
   <div class="daytype">
@@ -236,6 +248,11 @@ input::placeholder{color:var(--dim);font-style:italic}
       <div class="field"><label>Window 2 start</label><div id="cpWeStart1"></div></div>
       <div class="field"><label>Window 2 end</label><div id="cpWeEnd1"></div></div>
     </div>
+    <div class="field" style="max-width:260px;margin-bottom:6px">
+      <label>Window 1 target % (optional)</label>
+      <input id="cpWeTargetPct" type="number" step="1" min="0" max="100" placeholder="e.g. 80">
+    </div>
+    <div class="sub" style="margin:0 0 10px">Same as the weekday one above, applied to this day-type's own Window 1.</div>
     <div id="cpCalcWeekend"></div>
   </div>
 </div>
@@ -356,6 +373,7 @@ const CP_DEFAULT = {
   enabled: false, device: "", key: "set_ac_charge_current",
   min_a: 0, max_a: 45, nominal_voltage_v: 51.2, baseline_load_w: 100,
   windows: {weekday: [], weekend_or_holiday: []},
+  window1_target_pct: {},
   usage_window: ["06:00", "10:00"],
   recompute_times: ["10:00", "11:00", "12:00", "13:00"],
 };
@@ -577,6 +595,10 @@ function renderChargePlan(){
   $("cpVolt").value = cp.nominal_voltage_v ?? "";
   $("cpBaseline").value = cp.baseline_load_w ?? "";
 
+  const wtp = cp.window1_target_pct || {};
+  $("cpWdTargetPct").value = wtp.weekday ?? "";
+  $("cpWeTargetPct").value = wtp.weekend_or_holiday ?? "";
+
   const uw = cp.usage_window || ["", ""];
   $("cpUsageStart").innerHTML = timeBox("cpUsageStart", uw[0] || "");
   $("cpUsageEnd").innerHTML = timeBox("cpUsageEnd", uw[1] || "");
@@ -642,6 +664,19 @@ function wireChargePlanStatic(){
   $("cpMaxA").addEventListener("change", () => { config.charge_plan.max_a = parseFloat($("cpMaxA").value) || 0; });
   $("cpVolt").addEventListener("change", () => { config.charge_plan.nominal_voltage_v = parseFloat($("cpVolt").value) || null; });
   $("cpBaseline").addEventListener("change", () => { config.charge_plan.baseline_load_w = parseFloat($("cpBaseline").value) || 0; });
+  $("cpWdTargetPct").addEventListener("change", () => { setWindow1TargetPct("weekday", $("cpWdTargetPct").value); });
+  $("cpWeTargetPct").addEventListener("change", () => { setWindow1TargetPct("weekend_or_holiday", $("cpWeTargetPct").value); });
+}
+
+// Blank clears that day-type's entry entirely (rather than storing null/0)
+// so charge_plan.window1_target_pct only ever has keys for day-types that
+// actually opted in -- _run_charge_plan checks with a plain .get(kind).
+function setWindow1TargetPct(kind, raw){
+  const cp = config.charge_plan;
+  cp.window1_target_pct = cp.window1_target_pct || {};
+  const v = parseFloat(raw);
+  if (raw === "" || isNaN(v)) delete cp.window1_target_pct[kind];
+  else cp.window1_target_pct[kind] = Math.max(0, Math.min(100, v));
 }
 
 // Time boxes, by contrast, DO need re-wiring every render() -- their
@@ -714,6 +749,7 @@ function renderChargePlanCurrent(){
 // above shows its effect here without a trip to the Settings page.
 function chargePlanCalcHtml(b, isToday, cp){
   if (!b) return `<div class="calc" style="color:var(--muted)">no data yet</div>`;
+  const isTarget = b.calc_mode === "window1_target";
   // Only the midnight slot ever estimates this term -- once we're at any
   // recompute anchor, the usage window has already happened and its
   // effect is already baked into remaining_ah above, so it's correctly
@@ -721,6 +757,7 @@ function chargePlanCalcHtml(b, isToday, cp){
   // continuously as the window itself plays out (usage_fraction < 1) --
   // the elapsed portion is real drain already showing up in remaining_ah,
   // same reasoning as the recompute cut, just gradual instead of a step.
+  // Not shown at all in window1_target mode -- see the Bank line below.
   const usageNote = cp.slot === "recompute"
     ? "(already reflected in current battery state -- not double-counted)"
     : !b.usage_source_date
@@ -728,6 +765,15 @@ function chargePlanCalcHtml(b, isToday, cp){
       : b.usage_fraction >= 1
         ? `(estimate, from ${b.usage_source_date})`
         : `(${Math.round(b.usage_fraction * 100)}% of ${b.usage_ah_full} Ah estimate from ${b.usage_source_date} -- window in progress)`;
+  // window1_target mode targets a fixed level by Window 1's end directly
+  // (see charge_planner.compute_window1_target) instead of estimating
+  // usage_window's draw and blending it across the whole day -- so the
+  // "Bank" line reads against that target, not nominal, and there is no
+  // usage line at all.
+  const bankLine = isTarget
+    ? `Bank: ${b.remaining_ah} / ${b.target_ah} Ah target (${b.target_pct}% of ${b.nominal_ah} Ah nominal, by Window 1 end) &rarr; deficit ${b.deficit_ah} Ah`
+    : `Bank: ${b.remaining_ah} / ${b.nominal_ah} Ah &rarr; deficit ${b.deficit_ah} Ah`;
+  const usageLine = isTarget ? "" : `<div>+ usage: ${b.usage_ah} Ah ${usageNote}</div>`;
   let write = `<span style="color:var(--muted)">hypothetical -- not today</span>`;
   if (isToday){
     write = cp.mode !== "applied"
@@ -740,8 +786,8 @@ function chargePlanCalcHtml(b, isToday, cp){
   }
   return `
     <div class="calc">
-      <div>Bank: ${b.remaining_ah} / ${b.nominal_ah} Ah &rarr; deficit ${b.deficit_ah} Ah</div>
-      <div>+ usage: ${b.usage_ah} Ah ${usageNote}</div>
+      <div>${bankLine}</div>
+      ${usageLine}
       <div>&minus; solar (net of baseline load): ${b.solar_ah} Ah</div>
       <div style="padding-left:1em">gross ${b.solar_ah_gross} Ah (${b.solar_kwh} kWh &divide; ${b.nominal_voltage_v} V) &minus; baseline ${b.baseline_ah} Ah (${b.baseline_load_w} W &times; ${b.solar_hours} daylight h)</div>
       <div>= needed ${b.needed_ah} Ah &divide; ${b.hours_remaining} h remaining = ${b.raw_a} A</div>

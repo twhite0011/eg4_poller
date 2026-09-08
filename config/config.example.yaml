@@ -158,3 +158,18 @@ charge_plan: {}   # see app/charge_planner.py -- schema reference below
 #     # produced, in case that one over- or under-estimated. A single
 #     # string ("10:00") is also accepted for a config written before this
 #     # became a list.
+#   window1_target_pct: {weekday: 80}
+#     # Per-kind opt-in (weekday here, weekend_or_holiday left unset --
+#     # add it too if wanted there). When set for a kind, that kind's
+#     # MIDNIGHT write stops estimating usage_window's draw altogether and
+#     # instead targets this % of nominal_ah by the end of that kind's
+#     # first window directly -- see charge_planner.compute_window1_target.
+#     # The estimate (the same protected-window gap measured on the most
+#     # recent comparable day) can be badly wrong when conditions actually
+#     # changed day to day -- a mild Friday underestimating a much hotter
+#     # Monday's AC load, say -- and since window 1's rate is the only
+#     # thing the midnight write actually controls in practice (the first
+#     # recompute anchor always overrides whatever midnight set before
+#     # window 2 even starts), blending in a shaky guess about window 2
+#     # never bought window 1 anything but risk. Unset (the default) keeps
+#     # the estimate-based behavior for that kind.

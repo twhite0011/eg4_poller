@@ -1406,6 +1406,18 @@ class Runner:
         whichever one today happens to be. Only today's own kind's
         breakdown is ever actually applied to hardware.
 
+        Each kind's breakdown comes from one of two formulas, chosen per
+        kind by whether charge_plan.window1_target_pct has an entry for
+        it: normally charge_planner.compute() (deficit + an ESTIMATED
+        usage_window draw, blended across the whole day); if a target %
+        is configured for this kind, charge_planner.compute_window1_target()
+        instead, which only ever applies at the midnight slot and targets
+        a fixed battery level by Window 1's end directly rather than
+        estimating -- see that function's docstring for why (an estimate
+        from the most recent comparable day can be badly wrong when
+        conditions actually changed, e.g. weather). See the per-kind loop
+        below for exactly how each is invoked.
+
         `today` is the PLAN date, not necessarily the real calendar date:
         _charge_plan_loop passes tomorrow's date here once today's own
         off-peak windows have ended, to preview tomorrow's midnight run
@@ -1490,9 +1502,42 @@ class Runner:
             LOG.warning("charge_plan: forecast fetch failed, treating solar as 0: %s", e)
 
         today_kind = automation.day_kind(today, holidays)
+        target_pcts = cfg.get("window1_target_pct") or {}
         by_kind = {}
         for kind in ("weekday", "weekend_or_holiday"):
             windows_k = charge_planner.windows_for_kind(cfg.get("windows") or {}, kind)
+            target_pct = target_pcts.get(kind)
+
+            # window1_target_pct mode: only ever at the midnight slot -- by
+            # any recompute anchor, window 1 is already over (recompute_times
+            # all fall at/after usage_window's end, which is window 1's own
+            # end by convention), so hours_remaining_from([window1], from_t)
+            # would just be 0 and there'd be nothing left to target. Only
+            # gates on `slot`, not on `now` directly -- from_t already
+            # reflects real time for an in-progress plan (see the caller),
+            # so this naturally stops contributing once window 1 has ended,
+            # the same way the estimate path's usage taper does.
+            if slot == "midnight" and target_pct and windows_k:
+                window1 = [windows_k[0]]
+                hours_remaining = charge_planner.hours_remaining_from(window1, from_t)
+                solar_kwh, solar_hours = 0.0, 0.0
+                if fresult:
+                    solar_kwh = charge_planner.solar_kwh_for_windows(
+                        fresult["series"], today, window1, from_t, zone)
+                    solar_hours = charge_planner.solar_hours_for_windows(
+                        fresult["series"], today, window1, from_t, zone)
+                breakdown = charge_planner.compute_window1_target(
+                    remaining_ah=remaining_ah, nominal_ah=nominal_ah, target_pct=target_pct,
+                    solar_kwh=solar_kwh, nominal_voltage_v=cfg.get("nominal_voltage_v") or 51.2,
+                    hours_remaining=hours_remaining,
+                    min_a=cfg.get("min_a", 0), max_a=cfg.get("max_a", 45),
+                    baseline_load_w=cfg.get("baseline_load_w") or 0.0,
+                    solar_hours=solar_hours,
+                )
+                by_kind[kind] = dict(breakdown, usage_source_date=None, usage_ah=0.0,
+                                      usage_ah_full=0.0, usage_fraction=0.0, calc_mode="window1_target")
+                continue
+
             hours_remaining = charge_planner.hours_remaining_from(windows_k, from_t)
             usage_ah, usage_source, usage_ah_full, usage_fraction = await self._charge_plan_usage_ah(
                 cfg, kind, slot, today, zone, holidays, from_t)
@@ -1511,7 +1556,8 @@ class Runner:
                 solar_hours=solar_hours,
             )
             by_kind[kind] = dict(breakdown, usage_source_date=usage_source,
-                                  usage_ah_full=usage_ah_full, usage_fraction=usage_fraction)
+                                  usage_ah_full=usage_ah_full, usage_fraction=usage_fraction,
+                                  target_pct=None, target_ah=None, calc_mode="estimate")
 
         result: dict = {}
         ok = None

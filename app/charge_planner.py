@@ -257,3 +257,63 @@ def compute(remaining_ah: float, nominal_ah: float, usage_ah: float, solar_kwh: 
         "max_a": max_a,
         "applied_a": applied_a,
     }
+
+
+def compute_window1_target(remaining_ah: float, nominal_ah: float, target_pct: float,
+                            solar_kwh: float, nominal_voltage_v: float, hours_remaining: float,
+                            min_a: float, max_a: float, baseline_load_w: float = 0.0,
+                            solar_hours: float = 0.0) -> dict:
+    """Alternate to compute() for charge_plan.window1_target_pct -- targets
+    a FIXED battery level by the end of window 1 (the off-peak window
+    ending right before usage_window starts) directly, instead of
+    compute()'s deficit + an ESTIMATED usage_window draw blended across
+    the whole day. The estimate (the same protected-window gap measured
+    on the most recent comparable day) can be badly wrong when conditions
+    actually change day to day -- e.g. a mild Friday underestimating a
+    much hotter Monday's AC load -- and since window 1's own rate is the
+    only thing the midnight write actually controls in practice (window 2
+    always gets its own fresh rate at the first recompute anchor, before
+    window 2 even starts, overriding whatever midnight set), blending in
+    a shaky guess about window 2 never bought window 1 anything but risk.
+    A fixed target sidesteps the guess entirely: charge at whatever rate
+    gets the bank to target_pct% of nominal by window 1's end, full stop.
+
+    deficit_ah = max(0, target_ah - remaining_ah)     (how far below target)
+    solar_ah   = max(0, gross_solar_ah - baseline_load_ah)   (same as compute(),
+                 restricted to window 1 -- usually ~0, since window 1 is
+                 typically overnight, but not assumed to be)
+    needed_ah  = deficit_ah - solar_ah
+    amps       = needed_ah / hours_remaining           (window 1's own
+                 hours only, not the whole day -- see hours_remaining_from
+                 called with just [window 1] at the call site)
+
+    No usage_ah term at all -- window 1 ends exactly where usage_window
+    begins, so there is nothing of it to estimate or subtract here."""
+    target_ah = nominal_ah * (target_pct / 100)
+    deficit_ah = max(0.0, target_ah - remaining_ah)
+    solar_ah_gross = (solar_kwh * 1000 / nominal_voltage_v) if nominal_voltage_v else 0.0
+    baseline_ah = ((baseline_load_w * solar_hours) / nominal_voltage_v) if nominal_voltage_v else 0.0
+    solar_ah = max(0.0, solar_ah_gross - baseline_ah)
+    needed_ah = deficit_ah - solar_ah
+    raw_a = needed_ah / hours_remaining if hours_remaining > 0 else 0.0
+    applied_a = min(max_a, max(min_a, math.ceil(raw_a)))
+    return {
+        "remaining_ah": round(remaining_ah, 2),
+        "nominal_ah": round(nominal_ah, 2),
+        "target_pct": target_pct,
+        "target_ah": round(target_ah, 2),
+        "deficit_ah": round(deficit_ah, 2),
+        "solar_kwh": round(solar_kwh, 3),
+        "nominal_voltage_v": nominal_voltage_v,
+        "baseline_load_w": baseline_load_w,
+        "solar_hours": solar_hours,
+        "solar_ah_gross": round(solar_ah_gross, 2),
+        "baseline_ah": round(baseline_ah, 2),
+        "solar_ah": round(solar_ah, 2),
+        "needed_ah": round(needed_ah, 2),
+        "hours_remaining": round(hours_remaining, 2),
+        "raw_a": round(raw_a, 2),
+        "min_a": min_a,
+        "max_a": max_a,
+        "applied_a": applied_a,
+    }
