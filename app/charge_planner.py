@@ -148,12 +148,24 @@ def solar_kwh_for_windows(series: list[dict], today: date, windows_today: list[t
 
 def solar_hours_for_windows(series: list[dict], today: date, windows_today: list[tuple[dtime, dtime]],
                              from_t: dtime, zone: tzinfo_t) -> float:
-    """Count of hours in `series` with nonzero forecast production (w > 0
-    -- forecast.py's own GTI_FLOOR already zeroes out negligible low-sun
+    """Hours in `series` with nonzero forecast production (w > 0 --
+    forecast.py's own GTI_FLOOR already zeroes out negligible low-sun
     hours, so this is "hours the model considers daylight", not literally
     any nonzero float) that fall within today's charge windows, clipped to
-    at/after from_t -- same window-clipping as solar_kwh_for_windows,
-    counting hours instead of summing kWh.
+    at/after from_t -- same window-clipping as solar_kwh_for_windows.
+
+    Pro-rated per hour, same overlap math as forecast.kwh_between, NOT a
+    plain count of matching hourly buckets -- from_t ticks forward
+    continuously between recompute anchors (see _charge_plan_loop), so it
+    routinely lands mid-hour; counting that hour as either a full 1.0 or a
+    flat 0 (depending on which side of the bucket's own timestamp from_t
+    happened to fall) is wrong either way and was the reason this used to
+    always read as a whole number even mid-hour, one bucket short or long
+    of the truth. A daylight hour split by from_t now contributes exactly
+    the fraction of it still ahead, matching what solar_kwh_for_windows
+    already counts as available production for that same fraction --
+    keeping the two figures (Ah gross and the baseline-load hours it's
+    divided against) consistent with each other.
 
     This is what baseline_load_w gets multiplied by in compute(), NOT
     hours_remaining -- a charge window commonly spans nighttime hours
@@ -165,14 +177,20 @@ def solar_hours_for_windows(series: list[dict], today: date, windows_today: list
     weekend window with ~7 daylight hours, that's 2x too much, wiping out
     most or all of the solar credit instead of just the amount solar
     actually would have covered for that draw."""
-    count = 0
+    total = 0.0
     for start, end in windows_today:
         s = max(start, from_t)
         if end <= s:
             continue
         s_dt, e_dt = datetime.combine(today, s, zone), datetime.combine(today, end, zone)
-        count += sum(1 for p in series if s_dt <= p["dt"] < e_dt and p["w"] > 0)
-    return count
+        for p in series:
+            if p["w"] <= 0:
+                continue
+            p_start, p_end = p["dt"] - timedelta(hours=1), p["dt"]
+            overlap_s = (min(p_end, e_dt) - max(p_start, s_dt)).total_seconds()
+            if overlap_s > 0:
+                total += overlap_s / 3600
+    return round(total, 2)
 
 
 def compute(remaining_ah: float, nominal_ah: float, usage_ah: float, solar_kwh: float,
