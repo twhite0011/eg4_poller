@@ -749,7 +749,19 @@ function renderChargePlanCurrent(){
 // above shows its effect here without a trip to the Settings page.
 function chargePlanCalcHtml(b, isToday, cp){
   if (!b) return `<div class="calc" style="color:var(--muted)">no data yet</div>`;
+  // b.calc_mode reflects which FORMULA actually ran THIS tick
+  // (compute_window1_target only at the midnight slot); b.target_pct
+  // rides along on every slot for a kind that has window1_target_pct
+  // configured at all, even a recompute tick that still ran the estimate
+  // formula (usage_ah is correctly 0 there either way -- recompute's cut
+  // doesn't depend on which midnight formula ran). The Bank line reads
+  // against calc_mode, since that's what this tick's numbers actually
+  // are; the usage line is hidden by target_pct instead, since a kind
+  // using window1_target doesn't use the usage-estimate concept at any
+  // slot -- showing "+ usage: 0.0 Ah" every recompute tick would just be
+  // noise for a term that no longer means anything for this kind.
   const isTarget = b.calc_mode === "window1_target";
+  const usesTargetMode = b.target_pct != null;
   // Only the midnight slot ever estimates this term -- once we're at any
   // recompute anchor, the usage window has already happened and its
   // effect is already baked into remaining_ah above, so it's correctly
@@ -757,7 +769,6 @@ function chargePlanCalcHtml(b, isToday, cp){
   // continuously as the window itself plays out (usage_fraction < 1) --
   // the elapsed portion is real drain already showing up in remaining_ah,
   // same reasoning as the recompute cut, just gradual instead of a step.
-  // Not shown at all in window1_target mode -- see the Bank line below.
   const usageNote = cp.slot === "recompute"
     ? "(already reflected in current battery state -- not double-counted)"
     : !b.usage_source_date
@@ -767,13 +778,12 @@ function chargePlanCalcHtml(b, isToday, cp){
         : `(${Math.round(b.usage_fraction * 100)}% of ${b.usage_ah_full} Ah estimate from ${b.usage_source_date} -- window in progress)`;
   // window1_target mode targets a fixed level by Window 1's end directly
   // (see charge_planner.compute_window1_target) instead of estimating
-  // usage_window's draw and blending it across the whole day -- so the
-  // "Bank" line reads against that target, not nominal, and there is no
-  // usage line at all.
+  // usage_window's draw and blending it across the whole day -- so at the
+  // midnight slot the "Bank" line reads against that target, not nominal.
   const bankLine = isTarget
     ? `Bank: ${b.remaining_ah} / ${b.target_ah} Ah target (${b.target_pct}% of ${b.nominal_ah} Ah nominal, by Window 1 end) &rarr; deficit ${b.deficit_ah} Ah`
     : `Bank: ${b.remaining_ah} / ${b.nominal_ah} Ah &rarr; deficit ${b.deficit_ah} Ah`;
-  const usageLine = isTarget ? "" : `<div>+ usage: ${b.usage_ah} Ah ${usageNote}</div>`;
+  const usageLine = usesTargetMode ? "" : `<div>+ usage: ${b.usage_ah} Ah ${usageNote}</div>`;
   let write = `<span style="color:var(--muted)">hypothetical -- not today</span>`;
   if (isToday){
     write = cp.mode !== "applied"

@@ -1555,9 +1555,20 @@ class Runner:
                 baseline_load_w=cfg.get("baseline_load_w") or 0.0,
                 solar_hours=solar_hours,
             )
+            # target_pct rides along even on this (estimate-formula) path --
+            # not just None -- so a kind that has window1_target_pct
+            # configured is identifiable as such at EVERY slot, not only
+            # the midnight tick that actually used compute_window1_target.
+            # At recompute this branch is still what runs even for a
+            # target-mode kind (usage_ah is correctly 0 there regardless of
+            # mode -- recompute's cut doesn't depend on which midnight
+            # formula ran), but the dashboard has no reason to show a
+            # "+ usage: 0.0 Ah" line for a kind that no longer uses the
+            # usage-estimate concept at all -- see the UI's target_pct
+            # check, not calc_mode, for whether to render that line.
             by_kind[kind] = dict(breakdown, usage_source_date=usage_source,
                                   usage_ah_full=usage_ah_full, usage_fraction=usage_fraction,
-                                  target_pct=None, target_ah=None, calc_mode="estimate")
+                                  target_pct=target_pct, target_ah=None, calc_mode="estimate")
 
         result: dict = {}
         ok = None
