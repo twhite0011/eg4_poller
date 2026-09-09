@@ -726,6 +726,21 @@ class Runner:
         # iteration by _publish_bank -- see _run_charge_plan's comment on
         # why it reads this instead of calling bank_join() itself.
         self._last_bank: dict | None = None
+        # _charge_plan_loop's "never write for whatever anchor was already
+        # current at startup" guard -- lives here, on the Runner, NOT as a
+        # local in that function, because run()'s outer loop hands
+        # _charge_plan_loop a brand new coroutine (fresh local scope) on
+        # EVERY MQTT reconnect, not only an actual container restart. A
+        # local would have re-armed on each reconnect too -- and this
+        # project has an as-yet-unfixed aiomqtt reconnect issue (see the
+        # "Unexpected message ID" warnings) that can fire every 10-20s --
+        # so a local guard could pin an anchor as "already current" forever
+        # and never once see it as a live transition, even hours later.
+        # Sitting on self instead, it's captured once per real process
+        # lifetime and survives reconnects, same as _last_forecast/
+        # _last_bank above.
+        self._charge_plan_startup_baseline: str | None = "__uncaptured__"
+        self._charge_plan_startup_baseline_date: date | None = None
 
         seen_ports: dict[str, str] = {}
         for dev_cfg in devices_cfg:
@@ -1249,15 +1264,18 @@ class Runner:
         user-controlled list of compute times (add "00:00" to it for a
         midnight run). Before any of today's configured times has passed,
         `current` is None and nothing writes -- see the None handling
-        below. _startup_baseline (captured once, the first tick of this
-        process) records whatever anchor was ALREADY current at boot, so
-        that anchor is never retroactively written just because the
-        process happened to start after it had already passed (e.g. the
-        restart a config save triggers landing a few minutes after an
-        anchor the new config just added, which was never really "hit"
-        live) -- the loop simply arms itself with that as a baseline and
-        waits for the NEXT genuine transition. ran_anchors (persisted
-        across restarts, see _load_charge_plan_anchors) is still what
+        below. self._charge_plan_startup_baseline (captured once per real
+        process lifetime -- on self, not a loop-local, since this whole
+        coroutine is recreated on every MQTT reconnect too, see
+        Runner.__init__) records whatever anchor was ALREADY current at
+        that first capture, so that anchor is never retroactively written
+        just because the process (or an internal MQTT reconnect) happened
+        to start observing after it had already passed (e.g. the restart
+        a config save triggers landing a few minutes after an anchor the
+        new config just added, which was never really "hit" live) -- the
+        loop simply arms itself with that as a baseline and waits for the
+        NEXT genuine transition. ran_anchors (persisted across restarts,
+        see _load_charge_plan_anchors) is still what
         allows retrying a transition that WAS live-observed but failed to
         actually write (bank data not ready, register write rejected,
         etc.) until it succeeds, without re-consuming it once it does --
@@ -1283,13 +1301,6 @@ class Runner:
         # _load_charge_plan_anchors's comment above for why.
         ran_today_date, ran_anchors = _load_charge_plan_anchors()
         published_since_start = False
-        # Sentinel, not None -- None is `current`'s own legitimate "no
-        # anchor reached yet today" value, so it can't double as "not
-        # captured yet" here too. Captured exactly once, on this
-        # process's first tick that actually reaches the anchor
-        # computation below; never updated again after that.
-        startup_baseline = "__uncaptured__"
-        startup_baseline_date: date | None = None
 
         while not self._stop.is_set():
             cfg = self.charge_plan_cfg
@@ -1344,8 +1355,12 @@ class Runner:
                         # Arm the startup guard on this process's first real
                         # tick -- whatever anchor is already current right
                         # now must never be treated as a live transition.
-                        if startup_baseline == "__uncaptured__":
-                            startup_baseline, startup_baseline_date = current, today
+                        # Lives on self, not a local -- see Runner.__init__'s
+                        # comment on why (this coroutine itself is recreated
+                        # on every MQTT reconnect, not only a real restart).
+                        if self._charge_plan_startup_baseline == "__uncaptured__":
+                            self._charge_plan_startup_baseline = current
+                            self._charge_plan_startup_baseline_date = today
                         # Hours/solar remaining count down continuously from
                         # the ACTUAL clock, not from whichever anchor is
                         # "current" -- the anchor only gates usage_ah (via
@@ -1363,8 +1378,8 @@ class Runner:
                         # boot, not a live transition" -- see the docstring
                         # and the arming just above.
                         is_startup_baseline = (current is not None
-                                                and today == startup_baseline_date
-                                                and current == startup_baseline)
+                                                and today == self._charge_plan_startup_baseline_date
+                                                and current == self._charge_plan_startup_baseline)
                         write = (current is not None and bool(cfg.get("enabled"))
                                  and current not in ran_anchors and not is_startup_baseline)
 
