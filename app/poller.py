@@ -1120,16 +1120,28 @@ class Runner:
         # anywhere near as often as the battery side updates -- the
         # forecast itself doesn't move much faster than that anyway.
         FORECAST_INTERVAL_S = 900
-        try:
-            await asyncio.wait_for(self._stop.wait(), timeout=20)
-        except asyncio.TimeoutError:
-            pass
+        # Right after a restart (e.g. the one a Config-page save triggers),
+        # self._last_forecast is None until the first fetch below actually
+        # lands -- every solar figure charge_plan shows (solar_kwh,
+        # solar_hours, and everything derived from them) reads as 0 until
+        # then. There used to be a flat 20s wait before even trying, and if
+        # that one attempt failed for any reason (DNS not up yet this soon
+        # after container start, a transient Open-Meteo hiccup -- see the
+        # 503 in this project's own history), nothing retried for a full
+        # FORECAST_INTERVAL_S (15 minutes), which is what "solar estimate
+        # took a long time to load after a save and restart" was. Same
+        # fix as _charge_plan_loop's FAST_RETRY_S: try immediately, and on
+        # failure keep retrying every FAST_RETRY_S instead of waiting out
+        # the normal cadence, until the first fetch actually succeeds.
+        FAST_RETRY_S = 5
+        fetched_since_start = False
 
         while not self._stop.is_set():
             try:
                 raw = await forecast.fetch_raw(self._http, lat, lon, tz)
                 result = forecast.model(raw, tz)
                 self._last_forecast = result
+                fetched_since_start = True
                 f = result["fields"]
 
                 topic = f"{self.base_topic}/derived/forecast"
@@ -1151,8 +1163,9 @@ class Runner:
             except Exception as e:
                 LOG.warning("forecast fetch failed: %s", e)
 
+            interval = FORECAST_INTERVAL_S if fetched_since_start else FAST_RETRY_S
             try:
-                await asyncio.wait_for(self._stop.wait(), timeout=FORECAST_INTERVAL_S)
+                await asyncio.wait_for(self._stop.wait(), timeout=interval)
                 break
             except asyncio.TimeoutError:
                 pass
