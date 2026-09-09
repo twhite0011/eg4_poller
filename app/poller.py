@@ -1329,7 +1329,17 @@ class Runner:
                         anchors = sorted(set(recompute_times), key=charge_planner.parse_hhmm)
                         past = [a for a in anchors if charge_planner.parse_hhmm(a) <= now.time()]
                         current = max(past, key=charge_planner.parse_hhmm) if past else None
-                        slot = "midnight" if current == "00:00" else "recompute"
+                        # "midnight" slot = today's FIRST configured anchor,
+                        # whatever clock time that actually is -- NOT a
+                        # literal "00:00" string match. A config with
+                        # "00:27" (or any other) as its earliest entry, not
+                        # exactly "00:00", used to silently fall through to
+                        # "recompute" for its first-of-the-day run: usage_ah
+                        # forced to 0 instead of estimated, and
+                        # window1_target_pct never applying at all --
+                        # producing a blended whole-day rate at a time meant
+                        # to be Window 1's own, with no error or warning.
+                        slot = "midnight" if current == anchors[0] else "recompute"
 
                         # Arm the startup guard on this process's first real
                         # tick -- whatever anchor is already current right
