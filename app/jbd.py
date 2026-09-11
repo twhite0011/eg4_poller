@@ -79,41 +79,30 @@ FACTORY_MODE_REG = 0x00
 FACTORY_MODE_ENTER = bytes([0x56, 0x78])
 FACTORY_MODE_EXIT = bytes([0x00, 0x00])
 
-# The capacity(SOC)-to-voltage calibration curve: ten big-endian u16 mV
-# values, 100% down to 10% in descending order, back to back (20 bytes).
-# This is what the BMS actually uses to turn a rest voltage into a %
-# figure between coulomb-counter recalibrations -- an inverted pair (a
-# LOWER tier reading a HIGHER voltage than the tier above it) makes that
-# lookup ambiguous right at the inversion.
-CAPACITY_TABLE_REG = 0x2F
+# The capacity(SOC)-to-voltage calibration curve -- what the BMS uses to
+# turn a rest voltage into a % figure between coulomb-counter
+# recalibrations. An inverted pair (a LOWER tier reading a HIGHER
+# voltage than the tier above it) makes that lookup ambiguous right at
+# the inversion -- the Eco-Worthy Cubix packs this project talks to
+# shipped with exactly that at their 10%/20% tiers.
+#
+# NOT one contiguous block. The commonly-documented JBD register 0x2F
+# turned out to be something else entirely on this firmware (a 2-byte
+# value, not a 20-byte table) -- tools/jbd_scan_registers.py's read-only
+# probe found each tier living at its own separate register instead,
+# split across two ranges (likely an original 4-tier table at
+# 0x32-0x35 with a later 6-tier extension at 0x42-0x47, given the
+# grouping): confirmed by reading all ten and matching every single
+# value against the pack's own app, not assumed from documentation.
+CAPACITY_TIER_REGS: dict[int, int] = {
+    100: 0x47, 90: 0x42, 80: 0x32, 70: 0x43, 60: 0x33,
+    50: 0x44, 40: 0x34, 30: 0x45, 20: 0x35, 10: 0x46,
+}
 
 
 def build_write_request(reg: int, data: bytes) -> bytes:
     chk = checksum(len(data), data)
     return bytes([0xDD, 0x5A, reg, len(data)]) + data + bytes([(chk >> 8) & 0xFF, chk & 0xFF, 0x77])
-
-
-def encode_capacity_table(pct_to_mv: dict[int, int]) -> bytes:
-    """pct_to_mv must have exactly the keys 100,90,...,10 -- returns the
-    20-byte payload for CAPACITY_TABLE_REG, in the fixed 100%->10% order
-    the BMS expects regardless of the dict's own iteration order."""
-    tiers = list(range(100, 0, -10))
-    missing = [t for t in tiers if t not in pct_to_mv]
-    if missing:
-        raise ValueError(f"missing tiers: {missing}")
-    out = bytearray()
-    for t in tiers:
-        mv = pct_to_mv[t]
-        out += mv.to_bytes(2, "big")
-    return bytes(out)
-
-
-def decode_capacity_table(d: bytes) -> dict[int, int]:
-    """Inverse of encode_capacity_table -- {100: mv, 90: mv, ..., 10: mv}."""
-    if len(d) != 20:
-        raise ValueError(f"capacity table payload should be 20 bytes, got {len(d)}")
-    tiers = list(range(100, 0, -10))
-    return {t: int.from_bytes(d[i * 2:i * 2 + 2], "big") for i, t in enumerate(tiers)}
 
 
 def parse_response(buf: bytes, expect_cmd: int) -> bytes:
