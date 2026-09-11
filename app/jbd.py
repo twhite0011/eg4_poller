@@ -57,6 +57,65 @@ def build_request(cmd: int) -> bytes:
     return bytes([0xDD, 0xA5, cmd, 0x00, (chk >> 8) & 0xFF, chk & 0xFF, 0x77])
 
 
+# ---------------------------------------------------------------------------
+# Writes -- EEPROM parameters (protection thresholds, the capacity-voltage
+# table, etc.), NOT used by the normal poll cycle. Same frame shape as a
+# read, just 0x5A instead of 0xA5 and a real payload:
+#
+#   DD 5A <reg> <len> <data...> <chk_hi> <chk_lo> 77
+#
+# Most registers (including the capacity-voltage table, reg 0x2F below)
+# only accept writes after "factory mode" is unlocked -- write reg 0x00
+# with data b"\x56\x78" -- and nothing is actually committed to EEPROM
+# until factory mode is explicitly exited again -- write reg 0x00 with
+# data b"\x00\x00". Skipping that exit leaves the change live in RAM only
+# (lost on the BMS's own next power cycle) or, on some firmware, refused
+# outright. This is standard across the JBD/Jiabaida "Smart BMS" family
+# this project already talks to for reads (see the module docstring) --
+# not verified against Eco-Worthy's specific firmware build, hence
+# tools/jbd_capacity_table.py's read-and-compare-before-writing approach
+# rather than trusting this from documentation alone.
+FACTORY_MODE_REG = 0x00
+FACTORY_MODE_ENTER = bytes([0x56, 0x78])
+FACTORY_MODE_EXIT = bytes([0x00, 0x00])
+
+# The capacity(SOC)-to-voltage calibration curve: ten big-endian u16 mV
+# values, 100% down to 10% in descending order, back to back (20 bytes).
+# This is what the BMS actually uses to turn a rest voltage into a %
+# figure between coulomb-counter recalibrations -- an inverted pair (a
+# LOWER tier reading a HIGHER voltage than the tier above it) makes that
+# lookup ambiguous right at the inversion.
+CAPACITY_TABLE_REG = 0x2F
+
+
+def build_write_request(reg: int, data: bytes) -> bytes:
+    chk = checksum(len(data), data)
+    return bytes([0xDD, 0x5A, reg, len(data)]) + data + bytes([(chk >> 8) & 0xFF, chk & 0xFF, 0x77])
+
+
+def encode_capacity_table(pct_to_mv: dict[int, int]) -> bytes:
+    """pct_to_mv must have exactly the keys 100,90,...,10 -- returns the
+    20-byte payload for CAPACITY_TABLE_REG, in the fixed 100%->10% order
+    the BMS expects regardless of the dict's own iteration order."""
+    tiers = list(range(100, 0, -10))
+    missing = [t for t in tiers if t not in pct_to_mv]
+    if missing:
+        raise ValueError(f"missing tiers: {missing}")
+    out = bytearray()
+    for t in tiers:
+        mv = pct_to_mv[t]
+        out += mv.to_bytes(2, "big")
+    return bytes(out)
+
+
+def decode_capacity_table(d: bytes) -> dict[int, int]:
+    """Inverse of encode_capacity_table -- {100: mv, 90: mv, ..., 10: mv}."""
+    if len(d) != 20:
+        raise ValueError(f"capacity table payload should be 20 bytes, got {len(d)}")
+    tiers = list(range(100, 0, -10))
+    return {t: int.from_bytes(d[i * 2:i * 2 + 2], "big") for i, t in enumerate(tiers)}
+
+
 def parse_response(buf: bytes, expect_cmd: int) -> bytes:
     """Validate framing and checksum; return the payload."""
     if len(buf) < 7:
@@ -197,6 +256,13 @@ class JbdDevice:
 
     async def _transact(self, cmd: int) -> bytes:
         """Send a read request and return the validated payload."""
+        return await self._transact_raw(build_request(cmd), cmd)
+
+    async def _transact_raw(self, request: bytes, expect_cmd: int) -> bytes:
+        """Send a pre-built frame (read OR write -- see build_write_request)
+        and return the validated payload. A write's own response echoes the
+        register it targeted in the same header position a read's response
+        echoes its cmd, so both share this same send/parse shape."""
         # Drain anything stale before writing -- a partial previous response
         # would otherwise be parsed as the head of this one.
         try:
@@ -207,7 +273,7 @@ class JbdDevice:
         except asyncio.TimeoutError:
             pass
 
-        self._writer.write(build_request(cmd))
+        self._writer.write(request)
         await self._writer.drain()
 
         # Read the 4-byte header first so we know the payload length,
@@ -215,7 +281,22 @@ class JbdDevice:
         head = await asyncio.wait_for(self._reader.readexactly(4), timeout=self.timeout)
         ln = head[3]
         rest = await asyncio.wait_for(self._reader.readexactly(ln + 3), timeout=self.timeout)
-        return parse_response(head + rest, cmd)
+        return parse_response(head + rest, expect_cmd)
+
+    async def write_register(self, reg: int, data: bytes) -> bytes:
+        """Raw EEPROM-parameter write -- NOT used by the normal poll cycle,
+        and not safe to call while that cycle is also running against the
+        same port (see build_write_request's docstring on factory mode,
+        and tools/jbd_capacity_table.py for actual usage). Holds the same
+        lock poll() does, so at least this project's own two call sites
+        can't collide with each other -- a second process (or the phone
+        app) on the same wire is a different, real hazard this can't
+        protect against."""
+        async with self._lock:
+            if self._writer is None:
+                if not await self.connect():
+                    raise ConnectionError(f"{self.name}: not connected")
+            return await self._transact_raw(build_write_request(reg, data), reg)
 
     async def poll(self, tick_ts: float) -> dict:
         values: dict[str, Any] = {k: None for k in self.KEYS}
