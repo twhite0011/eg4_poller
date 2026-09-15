@@ -143,16 +143,17 @@ async def do_write(port: str, baud: int, confirm: bool):
             print("\n(dry run -- pass --confirm to actually write this)")
             return
 
-        print("\nresetting password to the 6-zero-byte default "
-              "(the vendor's own documented recovery path, not a bypass)...")
-        await dev.write_register(jbd.RESET_PASSWORD_REG, jbd.password_payload(jbd.RESET_PASSWORD_MAGIC))
-        await asyncio.sleep(0.3)
-
-        print("authenticating with the default password...")
-        await dev.write_register(jbd.USE_PASSWORD_REG, jbd.password_payload(jbd.DEFAULT_PASSWORD))
-        await asyncio.sleep(0.3)
-
-        print("entering factory mode...")
+        # No password step here -- confirmed via a live no-op write
+        # (jbd.CAPACITY_TIER_REGS[30] written back to its own current
+        # value, then discarded) that this firmware accepts tier writes
+        # right after factory mode alone, no auth needed. RESET_PASSWORD_REG
+        # itself timed out (register not implemented on this firmware,
+        # same as most of the 0x52-0x9F range -- not every JBD-family
+        # register exists on every build), which is what looked like a
+        # password requirement before the checksum bug was found and
+        # fixed. jbd.USE_PASSWORD_REG/password_payload are still there
+        # in case a different pack of this model needs them.
+        print("\nentering factory mode...")
         await dev.write_register(jbd.FACTORY_MODE_REG, jbd.FACTORY_MODE_ENTER)
         await asyncio.sleep(0.3)
 
