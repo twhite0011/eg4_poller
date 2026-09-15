@@ -1,21 +1,35 @@
 #!/usr/bin/env python3
 """One-off tool to read and fix a JBD/Jiabaida BMS's capacity(SOC)-to-
 voltage calibration table directly over its RS485/UART link -- for when
-the vendor's Bluetooth app can display it but can't write it (this
-project's own situation: the Eco-Worthy Cubix packs' 10%/20% tiers came
-out of the factory with 20% reading a LOWER voltage than 10%, which
-makes the BMS's voltage->SOC lookup ambiguous right at that inversion).
+the vendor's own Bluetooth app AND PC tool can display it but can't
+write it (this project's own situation: the Eco-Worthy Cubix packs'
+10%/20% tiers came out of the factory with 20% reading a LOWER voltage
+than 10%, which makes the BMS's voltage->SOC lookup ambiguous right at
+that inversion).
 
 Each tier lives at its OWN register (jbd.CAPACITY_TIER_REGS), not one
 contiguous block -- confirmed by reading all ten off a real pack and
 matching every value against its own app (see tools/jbd_scan_registers.py
 and app/jbd.py's CAPACITY_TIER_REGS comment for how that was found).
 
+The write path took two rounds to get right -- see app/jbd.py's module
+docstring and request_checksum() for the full story:
+  1. This project's own request checksum silently omitted the register
+     byte, so every write looked like the BMS ignoring it outright
+     (which is also what the vendor's own PC tool showed, since its
+     writes were ALSO blocked -- by password protection, a separate
+     issue). Fixed by matching gitlab.com/bms-tools/bms-tools's
+     verified-correct formula.
+  2. Firmware with password protection (this pack's -- JBD/Jiabaida
+     added it around firmware 0x17; this pack reports 0x32) silently
+     refuses factory-mode writes with no password sent first. This
+     tool resets to the documented 6-zero-byte default (the vendor's
+     own recovery path, not a project-specific backdoor) before every
+     write, rather than assuming a password that might not be right.
+
 NOT part of the normal poller -- this is deliberately a standalone
 script you run by hand, once, against a port the poller is NOT
-currently using. See app/jbd.py's build_write_request/write_register
-docstrings for the write protocol itself (factory-mode unlock, the
-commit-on-exit requirement).
+currently using.
 
 *** Stop the eg4poll container (or at least this device) before running
 *** this against a real port -- two things sending frames on the same
@@ -33,10 +47,12 @@ one poll cycle's response; harmless, it'll just retry next tick).
 `write` refuses to do anything without --confirm. It reads every tier
 first and prints the table either way, compares it against the exact
 known-bad table below and refuses to go further on any mismatch, then
-(only with --confirm) enters factory mode once, writes each changed
-tier's own register, exits factory mode (the actual EEPROM commit),
-waits, and reads every tier back to prove the change stuck -- printing
-a clear per-tier diff at the end, not just "done".
+(only with --confirm) resets the password, authenticates, enters
+factory mode, writes each changed tier's own register, exits factory
+mode WITH the save/commit payload (not just any exit -- see
+EXIT_FACTORY_MODE_SAVE), waits, and reads every tier back to prove the
+change stuck -- printing a clear per-tier diff at the end, not just
+"done".
 """
 
 import argparse
@@ -105,7 +121,7 @@ async def do_read(port: str, baud: int):
 
 
 async def do_write(port: str, baud: int, confirm: bool):
-    dev = jbd.JbdDevice({"name": "fixture", "port": port, "baud": baud})
+    dev = jbd.JbdDevice({"name": "fixture", "port": port, "baud": baud, "timeout": 5.0})
     try:
         if not await dev.connect():
             raise ConnectionError(f"could not open {port}")
@@ -127,17 +143,27 @@ async def do_write(port: str, baud: int, confirm: bool):
             print("\n(dry run -- pass --confirm to actually write this)")
             return
 
-        print("\nentering factory mode...")
+        print("\nresetting password to the 6-zero-byte default "
+              "(the vendor's own documented recovery path, not a bypass)...")
+        await dev.write_register(jbd.RESET_PASSWORD_REG, jbd.password_payload(jbd.RESET_PASSWORD_MAGIC))
+        await asyncio.sleep(0.3)
+
+        print("authenticating with the default password...")
+        await dev.write_register(jbd.USE_PASSWORD_REG, jbd.password_payload(jbd.DEFAULT_PASSWORD))
+        await asyncio.sleep(0.3)
+
+        print("entering factory mode...")
         await dev.write_register(jbd.FACTORY_MODE_REG, jbd.FACTORY_MODE_ENTER)
+        await asyncio.sleep(0.3)
 
         for pct, mv in changed.items():
             reg = jbd.CAPACITY_TIER_REGS[pct]
             print(f"writing {pct}% (reg 0x{reg:02X}) = {mv}mV...")
             await dev.write_register(reg, mv.to_bytes(2, "big"))
-            await asyncio.sleep(0.05)
+            await asyncio.sleep(0.1)
 
-        print("exiting factory mode (this is what commits it to EEPROM)...")
-        await dev.write_register(jbd.FACTORY_MODE_REG, jbd.FACTORY_MODE_EXIT)
+        print("exiting factory mode WITH save (commits to EEPROM)...")
+        await dev.write_register(jbd.EXIT_FACTORY_MODE_REG, jbd.EXIT_FACTORY_MODE_SAVE)
 
         await asyncio.sleep(1.0)   # give the BMS a moment before reading itself back
 
@@ -148,7 +174,7 @@ async def do_write(port: str, baud: int, confirm: bool):
             print("\nconfirmed: table now matches the corrected values exactly.")
         else:
             print("\nWARNING: readback does NOT match what was intended -- "
-                  "do not assume this took; inspect before trusting the pack's SOC%.")
+                  "do not assume this took; inspect before trusting this pack's SOC%.")
     finally:
         await dev.close()
 
