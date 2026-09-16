@@ -1368,15 +1368,6 @@ class Runner:
                         # to be Window 1's own, with no error or warning.
                         slot = "midnight" if current == anchors[0] else "recompute"
 
-                        # Arm the startup guard on this process's first real
-                        # tick -- whatever anchor is already current right
-                        # now must never be treated as a live transition.
-                        # Lives on self, not a local -- see Runner.__init__'s
-                        # comment on why (this coroutine itself is recreated
-                        # on every MQTT reconnect, not only a real restart).
-                        if self._charge_plan_startup_baseline == "__uncaptured__":
-                            self._charge_plan_startup_baseline = current
-                            self._charge_plan_startup_baseline_date = today
                         # Hours/solar remaining count down continuously from
                         # the ACTUAL clock, not from whichever anchor is
                         # "current" -- the anchor only gates usage_ah (via
@@ -1388,16 +1379,36 @@ class Runner:
                         # reflecting how much of today's window has already
                         # gone by.
                         from_t = now.time()
-                        # None (no anchor reached yet today) never writes.
-                        # Nor does whatever anchor this process's startup
-                        # baseline already pinned as "already current at
-                        # boot, not a live transition" -- see the docstring
-                        # and the arming just above.
-                        is_startup_baseline = (current is not None
-                                                and today == self._charge_plan_startup_baseline_date
-                                                and current == self._charge_plan_startup_baseline)
-                        write = (current is not None and bool(cfg.get("enabled"))
-                                 and current not in ran_anchors and not is_startup_baseline)
+
+                    # Arm the startup guard on this process's FIRST tick,
+                    # whichever branch above it took -- whatever anchor is
+                    # already current right now must never be treated as a
+                    # live transition. Lives on self, not a local -- see
+                    # Runner.__init__'s comment on why (this coroutine is
+                    # recreated on every MQTT reconnect, not only a real
+                    # restart). This used to sit inside the else-branch
+                    # only, so a process that started AFTER today's last
+                    # window had ended spent the whole evening in the
+                    # preview-tomorrow branch without ever arming, then
+                    # armed on its first post-midnight tick -- pinning
+                    # "00:00" itself as "already current at boot" and never
+                    # writing it. The config-save restart that a Config-page
+                    # edit in the evening triggers made that the common
+                    # case, not a corner. Capturing None here in the evening
+                    # branch is the correct baseline: no anchor was in
+                    # progress at boot, so midnight IS a live transition.
+                    if self._charge_plan_startup_baseline == "__uncaptured__":
+                        self._charge_plan_startup_baseline = current
+                        self._charge_plan_startup_baseline_date = today
+                    # None (no anchor reached yet today, or the preview-
+                    # tomorrow branch) never writes. Nor does whatever
+                    # anchor this process's startup baseline pinned as
+                    # "already current at boot, not a live transition".
+                    is_startup_baseline = (current is not None
+                                            and today == self._charge_plan_startup_baseline_date
+                                            and current == self._charge_plan_startup_baseline)
+                    write = (current is not None and bool(cfg.get("enabled"))
+                             and current not in ran_anchors and not is_startup_baseline)
 
                     published, applied = await self._run_charge_plan(
                         mqtt, cfg, slot, plan_date, zone, holidays, from_t, write)
