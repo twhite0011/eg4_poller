@@ -177,7 +177,7 @@ charge_plan: {}   # see app/charge_planner.py -- schema reference below
 #     # add it too if wanted there). When set for a kind, that kind's
 #     # MIDNIGHT write stops estimating usage_window's draw altogether and
 #     # instead targets this % of nominal_ah by the end of that kind's
-#     # first window directly -- see charge_planner.compute_window1_target.
+#     # first window directly -- see charge_planner.compute_target.
 #     # The estimate (the same protected-window gap measured on the most
 #     # recent comparable day) can be badly wrong when conditions actually
 #     # changed day to day -- a mild Friday underestimating a much hotter
@@ -187,3 +187,11 @@ charge_plan: {}   # see app/charge_planner.py -- schema reference below
 #     # window 2 even starts), blending in a shaky guess about window 2
 #     # never bought window 1 anything but risk. Unset (the default) keeps
 #     # the estimate-based behavior for that kind.
+#   window2_target_pct: {weekday: 90}
+#     # Same idea for the RECOMPUTE anchors (window 2), per kind. Every
+#     # recompute anchor falls after usage_window ends, so only window 2
+#     # is ahead of it; without this the recompute targets 100% of
+#     # nominal_ah by window 2's end. Set it to stop short of full -- e.g.
+#     # to leave headroom for the next day's solar rather than paying
+#     # off-peak grid for the last few percent. Independent of
+#     # window1_target_pct: either, both, or neither can be set.

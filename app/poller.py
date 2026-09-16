@@ -1500,7 +1500,7 @@ class Runner:
         kind by whether charge_plan.window1_target_pct has an entry for
         it: normally charge_planner.compute() (deficit + an ESTIMATED
         usage_window draw, blended across the whole day); if a target %
-        is configured for this kind, charge_planner.compute_window1_target()
+        is configured for this kind, charge_planner.compute_target()
         instead, which only ever applies at the midnight slot and targets
         a fixed battery level by Window 1's end directly rather than
         estimating -- see that function's docstring for why (an estimate
@@ -1593,6 +1593,7 @@ class Runner:
 
         today_kind = automation.day_kind(today, holidays)
         target_pcts = cfg.get("window1_target_pct") or {}
+        target2_pcts = cfg.get("window2_target_pct") or {}
 
         async def solar_for(windows: list) -> tuple[float, float]:
             """(solar_kwh, solar_hours) over just `windows`, from the same
@@ -1608,6 +1609,7 @@ class Runner:
         for kind in ("weekday", "weekend_or_holiday"):
             windows_k = charge_planner.windows_for_kind(cfg.get("windows") or {}, kind)
             target_pct = target_pcts.get(kind)
+            target2_pct = target2_pcts.get(kind)
 
             # Window 1 / Window 2 previews -- ALWAYS computed (continuously,
             # from real time, same as everything else) whenever this kind
@@ -1620,17 +1622,20 @@ class Runner:
             # top-level fields still drive the actual write exactly as
             # before; nothing here changes write behavior.
             #
-            # Window 1: compute_window1_target() -- shown even outside the
+            # Window 1: compute_target() -- shown even outside the
             # midnight slot (it just naturally reads 0 hours remaining
             # once Window 1 has passed, same as any other continuous
             # countdown here).
             #
-            # Window 2: compute() restricted to just window 2's own hours,
-            # usage_ah forced to 0 -- Window 2 always starts after
-            # usage_window ends, so there is never anything to estimate
-            # for it, the same reasoning recompute's usage_ah=0 cut uses.
-            # This is what a recompute anchor actually computes once it's
-            # reached (hours_remaining_from(windows_k, from_t) collapses to
+            # Window 2: restricted to just window 2's own hours, usage_ah
+            # forced to 0 -- Window 2 always starts after usage_window
+            # ends, so there is never anything to estimate for it, the
+            # same reasoning recompute's usage_ah=0 cut uses. With
+            # window2_target_pct set for this kind it's compute_target()
+            # aiming at that % by Window 2's end; otherwise compute(),
+            # which aims at 100% of nominal. This is what a recompute
+            # anchor actually computes once it's reached
+            # (hours_remaining_from(windows_k, from_t) collapses to
             # Window 2 alone by then anyway); showing it continuously just
             # makes that visible before the anchor, not only after. Only
             # meaningful with a real second window, hence len(...) >= 2.
@@ -1639,7 +1644,7 @@ class Runner:
                 w1 = [windows_k[0]]
                 hours_w1 = charge_planner.hours_remaining_from(w1, from_t)
                 solar_kwh_w1, solar_hours_w1 = await solar_for(w1)
-                window1_calc = charge_planner.compute_window1_target(
+                window1_calc = charge_planner.compute_target(
                     remaining_ah=remaining_ah, nominal_ah=nominal_ah, target_pct=target_pct,
                     solar_kwh=solar_kwh_w1, nominal_voltage_v=cfg.get("nominal_voltage_v") or 51.2,
                     hours_remaining=hours_w1,
@@ -1647,18 +1652,20 @@ class Runner:
                     baseline_load_w=cfg.get("baseline_load_w") or 0.0,
                     solar_hours=solar_hours_w1,
                 )
-                if len(windows_k) >= 2:
-                    w2 = [windows_k[1]]
-                    hours_w2 = charge_planner.hours_remaining_from(w2, from_t)
-                    solar_kwh_w2, solar_hours_w2 = await solar_for(w2)
-                    window2_calc = charge_planner.compute(
-                        remaining_ah=remaining_ah, nominal_ah=nominal_ah, usage_ah=0.0,
-                        solar_kwh=solar_kwh_w2, nominal_voltage_v=cfg.get("nominal_voltage_v") or 51.2,
-                        hours_remaining=hours_w2,
-                        min_a=cfg.get("min_a", 0), max_a=cfg.get("max_a", 45),
-                        baseline_load_w=cfg.get("baseline_load_w") or 0.0,
-                        solar_hours=solar_hours_w2,
-                    )
+            if (target_pct or target2_pct) and len(windows_k) >= 2:
+                w2 = [windows_k[1]]
+                hours_w2 = charge_planner.hours_remaining_from(w2, from_t)
+                solar_kwh_w2, solar_hours_w2 = await solar_for(w2)
+                common = dict(
+                    remaining_ah=remaining_ah, nominal_ah=nominal_ah,
+                    solar_kwh=solar_kwh_w2, nominal_voltage_v=cfg.get("nominal_voltage_v") or 51.2,
+                    hours_remaining=hours_w2,
+                    min_a=cfg.get("min_a", 0), max_a=cfg.get("max_a", 45),
+                    baseline_load_w=cfg.get("baseline_load_w") or 0.0,
+                    solar_hours=solar_hours_w2,
+                )
+                window2_calc = (charge_planner.compute_target(target_pct=target2_pct, **common)
+                                if target2_pct else charge_planner.compute(usage_ah=0.0, **common))
 
             # window1_target_pct mode: only ever at the midnight slot -- by
             # any recompute anchor, window 1 is already over (recompute_times
@@ -1672,6 +1679,16 @@ class Runner:
             if slot == "midnight" and target_pct and windows_k:
                 by_kind[kind] = dict(window1_calc, usage_source_date=None, usage_ah=0.0,
                                       usage_ah_full=0.0, usage_fraction=0.0, calc_mode="window1_target",
+                                      window1=window1_calc, window2=window2_calc)
+                continue
+            # window2_target_pct mode: the recompute anchors' counterpart.
+            # Every recompute anchor falls at/after usage_window's end, so
+            # by then only Window 2 is ahead of us and the estimate path
+            # below would target 100% of nominal by its end -- this
+            # targets the configured % instead, over the same hours.
+            if slot == "recompute" and target2_pct and len(windows_k) >= 2:
+                by_kind[kind] = dict(window2_calc, usage_source_date=None, usage_ah=0.0,
+                                      usage_ah_full=0.0, usage_fraction=0.0, calc_mode="window2_target",
                                       window1=window1_calc, window2=window2_calc)
                 continue
 
@@ -1695,7 +1712,7 @@ class Runner:
             # target_pct rides along even on this (estimate-formula) path --
             # not just None -- so a kind that has window1_target_pct
             # configured is identifiable as such at EVERY slot, not only
-            # the midnight tick that actually used compute_window1_target.
+            # the midnight tick that actually used compute_target.
             # At recompute this branch is still what runs even for a
             # target-mode kind (usage_ah is correctly 0 there regardless of
             # mode -- recompute's cut doesn't depend on which midnight

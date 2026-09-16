@@ -259,12 +259,18 @@ def compute(remaining_ah: float, nominal_ah: float, usage_ah: float, solar_kwh: 
     }
 
 
-def compute_window1_target(remaining_ah: float, nominal_ah: float, target_pct: float,
-                            solar_kwh: float, nominal_voltage_v: float, hours_remaining: float,
-                            min_a: float, max_a: float, baseline_load_w: float = 0.0,
-                            solar_hours: float = 0.0) -> dict:
-    """Alternate to compute() for charge_plan.window1_target_pct -- targets
-    a FIXED battery level by the end of window 1 (the off-peak window
+def compute_target(remaining_ah: float, nominal_ah: float, target_pct: float,
+                   solar_kwh: float, nominal_voltage_v: float, hours_remaining: float,
+                   min_a: float, max_a: float, baseline_load_w: float = 0.0,
+                   solar_hours: float = 0.0) -> dict:
+    """Alternate to compute() for charge_plan.window1_target_pct and
+    window2_target_pct -- targets a FIXED battery level by the end of ONE
+    window, given that window's own hours/solar. Written for window 1
+    (the rest of this docstring is in those terms); window2_target_pct
+    reuses it unchanged for the recompute anchors, where the only
+    difference is which window's hours and solar are passed in and that
+    100% (compute()'s implicit target) is replaced by the configured %.
+    Targets a level by the end of window 1 (the off-peak window
     ending right before usage_window starts) directly, instead of
     compute()'s deficit + an ESTIMATED usage_window draw blended across
     the whole day. The estimate (the same protected-window gap measured
