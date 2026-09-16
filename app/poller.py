@@ -1025,7 +1025,10 @@ class Runner:
             return
 
         derived_topic = f"{self.base_topic}/derived/{envelope['device']}"
-        payload = dict(out["fields"], tick_ts=out["tick_ts"])
+        # tags ride along so an external consumer (the Node-RED relay in
+        # node_red_flow/) can write the same Influx points this poller does
+        # without re-deriving role/device from the topic name.
+        payload = dict(out["fields"], tick_ts=out["tick_ts"], tags=out["tags"])
         payload.update(out["cell_fields"])
         try:
             await mqtt.publish(derived_topic, json.dumps(payload, separators=(",", ":")), qos=0, retain=False)
@@ -1074,7 +1077,7 @@ class Runner:
         if bank is None:
             return
         bank_topic = f"{self.base_topic}/derived/bank"
-        bank_payload = dict(bank["fields"], tick_ts=bank["tick_ts"])
+        bank_payload = dict(bank["fields"], tick_ts=bank["tick_ts"], tags=bank["tags"])
         try:
             await mqtt.publish(bank_topic, json.dumps(bank_payload, separators=(",", ":")), qos=0, retain=False)
         except Exception as e:
