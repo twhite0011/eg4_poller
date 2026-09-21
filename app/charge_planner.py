@@ -66,6 +66,19 @@ def windows_for_day(windows_cfg: dict, today: date, holidays: set[date]) -> list
     return windows_for_kind(windows_cfg, day_kind(today, holidays))
 
 
+def active_window_index(windows_today: list[tuple[dtime, dtime]], from_t: dtime) -> int | None:
+    """Which window a recompute at `from_t` belongs to: the one containing
+    from_t, else the next one still ahead, else the last (from_t is past
+    them all). None only for an empty list. Windows are in config order,
+    which is chronological -- index 0 is "Window 1", 1 is "Window 2"."""
+    if not windows_today:
+        return None
+    for i, (start, end) in enumerate(windows_today):
+        if from_t < end:
+            return i
+    return len(windows_today) - 1
+
+
 def hours_remaining_from(windows_today: list[tuple[dtime, dtime]], from_t: dtime) -> float:
     """Total hours across `windows_today` that fall at/after `from_t`. A
     window entirely before from_t contributes 0; one straddling it

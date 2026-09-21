@@ -1678,11 +1678,9 @@ class Runner:
                 window2_calc = (charge_planner.compute_target(target_pct=target2_pct, **common)
                                 if target2_pct else charge_planner.compute(usage_ah=0.0, **common))
 
-            # window1_target_pct mode: only ever at the midnight slot -- by
-            # any recompute anchor, window 1 is already over (recompute_times
-            # all fall at/after usage_window's end, which is window 1's own
-            # end by convention), so hours_remaining_from([window1], from_t)
-            # would just be 0 and there'd be nothing left to target. Only
+            # window1_target_pct at the midnight slot. (A recompute anchor
+            # that is still inside Window 1 -- a single-window day -- uses
+            # the same target via the recompute block just below.) Only
             # gates on `slot`, not on `now` directly -- from_t already
             # reflects real time for an in-progress plan (see the caller),
             # so this naturally stops contributing once window 1 has ended,
@@ -1692,16 +1690,40 @@ class Runner:
                                       usage_ah_full=0.0, usage_fraction=0.0, calc_mode="window1_target",
                                       window1=window1_calc, window2=window2_calc)
                 continue
-            # window2_target_pct mode: the recompute anchors' counterpart.
-            # Every recompute anchor falls at/after usage_window's end, so
-            # by then only Window 2 is ahead of us and the estimate path
-            # below would target 100% of nominal by its end -- this
-            # targets the configured % instead, over the same hours.
-            if slot == "recompute" and target2_pct and len(windows_k) >= 2:
-                by_kind[kind] = dict(window2_calc, usage_source_date=None, usage_ah=0.0,
-                                      usage_ah_full=0.0, usage_fraction=0.0, calc_mode="window2_target",
-                                      window1=window1_calc, window2=window2_calc)
-                continue
+            # Recompute anchors honor the target of whichever window they
+            # fall INSIDE (or the next one ahead): Window 2's target when
+            # the anchor is in Window 2 -- the weekday case, where every
+            # recompute lands after Window 1 has ended -- and Window 1's
+            # own target when the anchor is still in Window 1, which is
+            # every recompute on a single-window day. This used to apply
+            # only the Window 2 target and only with two windows, so on a
+            # weekend (one 00:00-14:00 window, all anchors inside it) every
+            # recompute fell through to the estimate path below and re-
+            # planned to 100% -- charging past the 90% the midnight write
+            # had correctly aimed for. The estimate path is now only for a
+            # window with no target set at all.
+            if slot == "recompute" and windows_k:
+                idx = charge_planner.active_window_index(windows_k, from_t)
+                t = target_pct if idx == 0 else target2_pct
+                if t:
+                    if idx == 1 and window2_calc is not None:
+                        calc = window2_calc
+                    else:
+                        w = [windows_k[idx]]
+                        solar_kwh_w, solar_hours_w = await solar_for(w)
+                        calc = charge_planner.compute_target(
+                            remaining_ah=remaining_ah, nominal_ah=nominal_ah, target_pct=t,
+                            solar_kwh=solar_kwh_w, nominal_voltage_v=cfg.get("nominal_voltage_v") or 51.2,
+                            hours_remaining=charge_planner.hours_remaining_from(w, from_t),
+                            min_a=cfg.get("min_a", 0), max_a=cfg.get("max_a", 45),
+                            baseline_load_w=cfg.get("baseline_load_w") or 0.0,
+                            solar_hours=solar_hours_w,
+                        )
+                    by_kind[kind] = dict(calc, usage_source_date=None, usage_ah=0.0,
+                                          usage_ah_full=0.0, usage_fraction=0.0,
+                                          calc_mode="window1_target" if idx == 0 else "window2_target",
+                                          window1=window1_calc, window2=window2_calc)
+                    continue
 
             hours_remaining = charge_planner.hours_remaining_from(windows_k, from_t)
             usage_ah, usage_source, usage_ah_full, usage_fraction = await self._charge_plan_usage_ah(

@@ -244,15 +244,17 @@ input::placeholder{color:var(--dim);font-style:italic}
       </div>
     </div>
     <div class="sub" style="margin:0 0 10px">
-      Window 1 target: when set, the midnight write charges Window 1 at
-      whatever rate reaches this % of nominal by Window 1's end -- instead
-      of estimating the protected-usage window's draw from the most recent
-      comparable day, which can be badly off if conditions changed (e.g. a
-      mild day underestimating a much hotter one's AC load). Leave blank to
-      keep using the estimate.
-      Window 2 target: the recompute anchors' counterpart -- each recompute
-      aims for this % by Window 2's end instead of 100%. Leave blank to
-      charge to full.
+      Window 1 target: when set, the midnight write -- and any compute
+      time that still falls inside Window 1 -- charges at whatever rate
+      reaches this % of nominal by Window 1's end, instead of estimating
+      the protected-usage window's draw from the most recent comparable
+      day, which can be badly off if conditions changed (e.g. a mild day
+      underestimating a much hotter one's AC load). Leave blank to keep
+      using the estimate.
+      Window 2 target: the same for compute times that fall inside Window
+      2 -- each aims for this % by Window 2's end instead of 100%. Leave
+      blank to charge to full. A day-type with a single window uses its
+      Window 1 target for every compute time.
     </div>
     <div id="cpCalcWeekday"></div>
   </div>
