@@ -13,7 +13,7 @@ services:
     # non-root uid that can't safely be handed the file-creation step) and
     # for why the poller account's password is generated here rather than
     # read from .env.
-    image: eclipse-mosquitto:2
+    image: eclipse-mosquitto:2.1.2-alpine
     container_name: eg4-mosquitto-init
     restart: "no"
     env_file:
@@ -25,7 +25,7 @@ services:
       - ./mosquitto/init-passwd.sh:/init-passwd.sh:ro
 
   mosquitto:
-    image: eclipse-mosquitto:2
+    image: eclipse-mosquitto:2.1.2-alpine
     container_name: eg4-mosquitto
     restart: unless-stopped
     depends_on:
@@ -68,7 +68,7 @@ services:
     # dashboard queries. See influx/init-read-token.sh for why this can't
     # just be another .env value -- InfluxDB generates the token string
     # itself, it can't be assigned one.
-    image: influxdb:2
+    image: influxdb:2.9.1
     container_name: eg4-influx-init
     restart: "no"
     depends_on:
@@ -120,7 +120,7 @@ services:
   # browser only ever has to know this one host.
   # --------------------------------------------------------------------
   nginx:
-    image: nginx:alpine
+    image: nginx:1.31.3-alpine
     container_name: eg4-nginx
     restart: unless-stopped
     depends_on:
