@@ -92,6 +92,47 @@ ERROR_BITS = {
 }
 
 
+# A live 16S LFP pack cannot read anywhere near this low -- cell UV cutoff
+# is ~2.5 V/cell, so even a fully protected, cut-off pack still reports
+# ~40 V, and the BMS is itself powered from the pack it is measuring. Used
+# only to reject an impossible frame outright (see implausible_reason).
+MIN_PACK_V = 20.0
+
+
+def implausible_reason(values: dict[str, Any]) -> str | None:
+    """Why this decoded block cannot be a real reading, or None if it looks
+    real. A successful Modbus read is NOT proof of good data: this LL-S
+    occasionally answers with a whole block of zeros -- correct CRC, no
+    exception code, every register 0x0000 -- and the driver used to decode
+    that into voltage 0.0, soc 0, nominal_ah 0 and publish it like any
+    other poll. Observed 10 times in 30 days, always a single isolated
+    tick (e.g. 2026-10-03 22:51:25, with the pack reading 82% / 52.8 V on
+    the samples either side), and each one corrupted that tick's bank
+    aggregate: nominal_ah 300 -> 200, remaining_ah 245 -> 163,
+    soc_spread 2 -> 82, while pack_count still said 3 because the zero
+    frame carried a perfectly fresh tick_ts.
+
+    The JBD packs never exhibit this -- their protocol checksums the
+    payload (app/jbd.py parse_response), so a bad frame never decodes at
+    all. Modbus RTU's CRC is validated too, which is the tell: the zeros
+    are what the BMS actually sent, not line corruption, so no amount of
+    transport-level checking would catch it. It has to be rejected on
+    physical plausibility instead.
+
+    Both checks below are impossibilities, not heuristics -- deliberately
+    NOT a "looks like a big jump" filter, which would also throw away
+    real fast transients this pack genuinely produces under a 20 A load.
+    A deeply discharged pack legitimately reports soc 0, so soc is never
+    judged on its own; voltage and design capacity are the invariants."""
+    v = values.get("voltage")
+    if isinstance(v, (int, float)) and v < MIN_PACK_V:
+        return f"voltage {v} V below {MIN_PACK_V} V floor"
+    cap = values.get("nominal_ah")
+    if isinstance(cap, (int, float)) and cap <= 0:
+        return f"nominal_ah {cap}"
+    return None
+
+
 def _s8_hi(regs: list[int], r: int) -> int:
     v = (regs[r] >> 8) & 0xFF
     return v - 0x100 if v >= 0x80 else v
@@ -266,8 +307,20 @@ class Eg4LlDevice:
                 if rr.isError():
                     LOG.debug("%s: modbus error: %s", self.name, rr)
                 else:
-                    values.update(decode_block(list(rr.registers)))
-                    ok = 1
+                    decoded = decode_block(list(rr.registers))
+                    bad = implausible_reason(decoded)
+                    if bad:
+                        # Treated exactly like a failed read: values stay
+                        # None, ok stays 0, so derive.transform() skips the
+                        # whole envelope (spans_ok == 0) and nothing is
+                        # published or written. WARNING, not debug -- this
+                        # is the pack misreporting, and it was invisible
+                        # for weeks precisely because nothing logged it.
+                        LOG.warning("%s: implausible frame rejected (%s)",
+                                    self.name, bad)
+                    else:
+                        values.update(decoded)
+                        ok = 1
             except Exception as e:
                 LOG.debug("%s: read failed: %s", self.name, e)
 
