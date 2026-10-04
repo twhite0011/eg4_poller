@@ -69,6 +69,47 @@ MAX_SKEW_S = 2.0
 # fresh reading for it on reconnect.
 OFFLINE_S = 30.0
 
+# Our own coulomb counter, independent of the pack's reported SOC.
+#
+# Why it exists: the Cubix packs' SOC/remaining_ah is derived through a
+# voltage->capacity table that left the factory broken (30% and 40% hold
+# the same voltage, 10% and 20% are inverted and 1 mV apart), so their
+# reported Ah sticks -- measured sitting at exactly 15.49 Ah for 217
+# minutes across three days while real cell voltage swung 3151-3234 mV.
+# The charge planner sizes the overnight rate off bank remaining_ah, so a
+# stuck value quietly mis-plans. Eco-Worthy confirmed the table defect;
+# it cannot be corrected over the wire (the BMS acknowledges EEPROM
+# writes with success and discards them -- verified against their own
+# JBD Tools, both under load and idle), so a firmware update is the only
+# vendor fix and this has to work around it meanwhile.
+#
+# What is NOT broken is the shunt. Integrating each pack's own reported
+# current across one full charge landed within 1.8% of the LL-S's own
+# counter, and gave 91-95 Ah on 100 Ah Cubix packs whose *reported* Ah
+# had only moved ~85 because it started pinned at the 15 Ah freeze. So
+# this counts amp-hours off the measurement the BMS gets right and
+# ignores the lookup it gets wrong.
+#
+# The anchor is the pack declaring 100%. That one SOC transition IS
+# trustworthy even on the broken packs -- it is a real voltage-triggered
+# full-charge reset, not a table lookup: all three packs declared it
+# within 5 minutes of each other at cell_max 3488-3536 mV with current
+# tapered to 0-5 A, each snapping remaining_ah to exactly 100.00. The
+# cell_max floor below is a guard so a malformed frame reporting 100%
+# cannot anchor us at the wrong place.
+COULOMB_ANCHOR_SOC = 100.0
+COULOMB_ANCHOR_CELL_MV = 3450
+# ...or the pack's own remaining_ah having snapped to its nominal, which is
+# the same full-charge reset seen from the other side. Both are needed, not
+# just the cell-voltage one: cell_max only sits above 3450 mV while charge
+# current is actually being pushed in, and falls back to ~3400 mV within
+# minutes of the charger stopping. A pack sitting genuinely full at rest
+# therefore cannot satisfy the voltage test, so a counter invalidated by a
+# sample gap while the bank was already full would have stayed unusable
+# until the NEXT day's charge -- which is exactly what the replay of
+# 2026-10-03/04 showed happening to cubix_1 after its adapter was borrowed.
+COULOMB_ANCHOR_NOMINAL_FRAC = 0.995
+
 
 class DeriveState:
     """Per-device state carried between polls. Two independent stores:
@@ -83,6 +124,8 @@ class DeriveState:
         # _log_fault_change log only on a real transition, not every ~5s
         # tick. See _log_fault_change below.
         self._fault: dict[str, tuple[bool, str]] = {}
+        # device -> {"ah", "ts", "anchor_ts", "valid"} for coulomb_count below.
+        self._coulomb: dict[str, dict[str, Any]] = {}
 
     def integrate(self, key: str, tick_ts: float, charge_w: float, discharge_w: float) -> dict:
         prev = self._energy.get(key)
@@ -108,6 +151,64 @@ class DeriveState:
             "energy_out_kwh": _r(tot_out / 1000, 5),
             "energy_net_kwh": _r((tot_in - tot_out) / 1000, 5),
         }
+
+
+    def coulomb_count(self, device: str, tick_ts: float, amps: float,
+                      nominal_ah: float | None, soc: float | None,
+                      cell_max_mv: float | None, reported_ah: float | None = None) -> dict:
+        """Trapezoidal amp-hour integration for one pack, re-anchored to
+        nominal every time the pack reaches a genuine full charge.
+
+        Deliberately refuses to report a number it cannot stand behind:
+        `valid` stays False until the first anchor of this process's life,
+        and goes back to False after any sample gap longer than MAX_DT_S
+        (a poller restart, or the pack being unplugged -- which happens on
+        this system, the adapters get borrowed for BMS work). Current that
+        flowed while nobody was counting is simply unknown, and carrying on
+        as if it were zero would bake that error in silently until the next
+        full charge. An invalid reading is published anyway, for continuity
+        of the series, but flagged so nothing downstream trusts it.
+
+        Accuracy is bounded by the shunt's zero-offset, which could not be
+        cleanly measured -- there is no guaranteed true-rest period here and
+        the inverter's own battery current reads ~1.12 A low, so it cannot
+        arbitrate. Any residual offset integrates into drift between
+        anchors, which is what coulomb_anchor_age_h is for: the longer
+        since the last full charge, the less the number is worth."""
+        prev = self._coulomb.get(device)
+        ah = prev["ah"] if prev else 0.0
+        valid = bool(prev and prev["valid"])
+        anchor_ts = prev["anchor_ts"] if prev else None
+
+        if prev is not None:
+            dt = tick_ts - prev["ts"]
+            if 0 < dt <= MAX_DT_S:
+                ah += ((prev["amps"] + amps) / 2) * dt / 3600
+            elif dt > MAX_DT_S:
+                valid = False
+
+        at_full_voltage = cell_max_mv is not None and cell_max_mv >= COULOMB_ANCHOR_CELL_MV
+        at_full_capacity = (reported_ah is not None and nominal_ah
+                            and reported_ah >= nominal_ah * COULOMB_ANCHOR_NOMINAL_FRAC)
+        anchored = (soc is not None and soc >= COULOMB_ANCHOR_SOC
+                    and (at_full_voltage or at_full_capacity) and nominal_ah)
+        if anchored:
+            ah, valid, anchor_ts = float(nominal_ah), True, tick_ts
+
+        # Clamped only for the published figure -- an integrator that has
+        # drifted past the ends of the pack is still wrong, but a negative
+        # or over-full Ah reading would be actively misleading to anything
+        # reading this. The drift stays visible via coulomb_vs_bms_ah in
+        # bank_join and via the anchor age.
+        if nominal_ah:
+            ah = min(max(ah, 0.0), float(nominal_ah))
+
+        self._coulomb[device] = {"ah": ah, "ts": tick_ts, "amps": amps,
+                                 "anchor_ts": anchor_ts, "valid": valid}
+        out = {"coulomb_remaining_ah": _r(ah, 3), "coulomb_valid": valid}
+        if anchor_ts is not None:
+            out["coulomb_anchor_age_h"] = _r((tick_ts - anchor_ts) / 3600, 3)
+        return out
 
 
 # Which decoded fields actually indicate a FAULT, per driver -- JBD
@@ -290,6 +391,17 @@ def transform(state: DeriveState, envelope: dict) -> dict | None:
             if volts is not None:
                 add("cell_sum_delta_v", _r(cell_sum - volts, 3))
 
+        # Our own amp-hour count, independent of the pack's own SOC -- see
+        # DeriveState.coulomb_count. Needs cell_max_mv, so it runs after the
+        # cell block above rather than beside the energy integration.
+        if amps is not None:
+            for k, val in state.coulomb_count(
+                envelope["device"], tick_ts, amps,
+                _num(v.get("nominal_ah")), _num(v.get("soc")),
+                fields.get("cell_max_mv"), _num(v.get("remaining_ah")),
+            ).items():
+                fields[k] = val
+
         # The LL-S reports 0 for any absent probe beyond the first two.
         temps_raw = v.get("temperatures_c") or []
         temps = [t for i, t in enumerate(temps_raw) if i < 2 or t != 0]
@@ -379,6 +491,28 @@ def bank_join(state: DeriveState) -> dict | None:
         fields["energy_net_kwh"] = round(fields["energy_in_kwh"] - fields["energy_out_kwh"], 5)
     if have("remaining_ah"):
         fields["remaining_ah"] = round(total("remaining_ah"), 2)
+
+    # Bank-level coulomb count: the per-pack figures summed, plus how far
+    # they have diverged from what the packs themselves claim. That
+    # divergence is the whole point of running this alongside rather than
+    # instead of the BMS values -- it is the number to watch over a few
+    # cycles before anything (the charge planner above all) is switched
+    # over to trusting this. Only summed when EVERY joined pack has a valid
+    # count: one unanchored pack makes the bank total meaningless, and a
+    # partial sum presented as a bank figure is exactly the class of bug
+    # the pack_count/OFFLINE_S work above exists to avoid.
+    if have("coulomb_remaining_ah") and all(p["fields"].get("coulomb_valid") for p in fresh):
+        fields["coulomb_remaining_ah"] = round(total("coulomb_remaining_ah"), 2)
+        fields["coulomb_valid"] = True
+        ages = [p["fields"]["coulomb_anchor_age_h"] for p in fresh
+                if isinstance(p["fields"].get("coulomb_anchor_age_h"), (int, float))]
+        if ages:
+            fields["coulomb_anchor_age_h"] = round(max(ages), 3)
+        if isinstance(fields.get("remaining_ah"), (int, float)):
+            fields["coulomb_vs_bms_ah"] = round(
+                fields["coulomb_remaining_ah"] - fields["remaining_ah"], 2)
+    else:
+        fields["coulomb_valid"] = False
     if have("nominal_ah"):
         fields["nominal_ah"] = round(total("nominal_ah"), 2)
 
