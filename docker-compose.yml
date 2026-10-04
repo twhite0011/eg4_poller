@@ -107,6 +107,17 @@ services:
       GF_SERVER_SERVE_FROM_SUB_PATH: "true"
       GF_ANALYTICS_REPORTING_ENABLED: "false"
       GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      # Grafana's default dataproxy timeout is 30s, and it fails a panel
+      # SILENTLY when a query exceeds it -- no error banner, just an empty
+      # or stale panel, which reads exactly like "the dashboard is slow and
+      # not updating". The battery-balance panels read raw 5-second
+      # per-cell data, so their cost scales with the time range: measured
+      # 9.6s at 14d, 20.7s at 30d, 32.5s at 90d for the heaviest one. The
+      # queries and the default range were fixed to land well under this
+      # (see grafana/provisioning/dashboards/json/battery_balance.json);
+      # this is headroom so that widening the time picker degrades into
+      # "slow" rather than back into "blank".
+      GF_DATAPROXY_TIMEOUT: "120"
     volumes:
       - grafana_data:/var/lib/grafana
       # Read-only: this is where influx-init wrote Grafana's own
