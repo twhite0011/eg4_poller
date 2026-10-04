@@ -705,6 +705,38 @@ function render(){
   renderPacks(); renderDiag(); renderFooter(); drawForecast();
 }
 
+// Our own amp-hour count (app/derive.py's coulomb_count) shown next to the
+// pack's own figure, because on the Cubix packs those two disagree and the
+// disagreement is the point: their SOC comes through a voltage->capacity
+// table that left the factory broken, so their reported Ah sticks (measured
+// frozen at 15.49 Ah for 217 minutes while real cell voltage swung 83 mV).
+// Ours counts amp-hours off the shunt instead and re-anchors every full
+// charge. Nothing acts on it yet -- the charge planner still reads the BMS
+// value -- so this row is here to be watched over a few cycles first.
+function countedRow(d){
+  const ours = d.coulomb_remaining_ah, bms = d.remaining_ah;
+  if (d.coulomb_valid !== true){
+    // Deliberately not a number. The counter refuses to report one before
+    // its first anchor or after a sample gap, since current that flowed
+    // while nobody was counting is unknown -- showing a figure anyway
+    // would be the exact silent-wrongness this whole thing exists to fix.
+    return `<div class="row"><span class="k">Counted</span><span class="v" style="color:var(--muted)"
+      title="Waiting for a full charge to anchor against. Set after any poller restart or gap in sampling.">—
+      <span style="font-size:10px">awaiting full charge</span></span></div>`;
+  }
+  const diff = (typeof ours==="number" && typeof bms==="number") ? ours-bms : null;
+  const age  = d.coulomb_anchor_age_h;
+  // Flag drift once it is big enough to matter to a charge plan, and
+  // separately once the anchor is old enough that drift is plausible.
+  const stale = typeof age==="number" && age > 36;
+  const far   = diff!==null && Math.abs(diff) >= 5;
+  const tint  = (stale||far) ? "var(--warn)" : "";
+  return `<div class="row"><span class="k">Counted</span><span class="v"${tint?` style="color:${tint}"`:""}>
+    ${ours.toFixed(1)} Ah${diff!==null?` <span style="font-size:10px">(${diff>=0?"+":""}${diff.toFixed(1)} vs BMS)</span>`:""}
+    <span class="prov derived" title="Integrated from the BMS shunt current, re-anchored at each full charge${
+      typeof age==="number"?` — last anchored ${age.toFixed(1)} h ago`:""}"></span></span></div>`;
+}
+
 function packCard(id,d){
   const soc = d.soc ?? 0;
   const cells = [];
@@ -734,9 +766,11 @@ function packCard(id,d){
     <h2>${id.replace(/_/g," ")}</h2>
     <div class="model">${MODELS[id]||""}</div>
     <div class="row" style="padding:0 0 6px"><span class="k">State of charge</span>
-      <span class="v">${soc.toFixed(0)}%<span class="prov measured" title="BMS coulomb count"></span></span></div>
+      <span class="v">${soc.toFixed(0)}%<span class="prov derived" title="The pack's own SOC. On the Cubix packs this comes from a factory-broken voltage-to-capacity table and sticks — compare the Counted row below."></span></span></div>
     <div class="soc-track"><div class="soc-fill" style="width:${clamp(soc,0,100)}%"></div></div>
     <div style="height:8px"></div>
+    <div class="row"><span class="k">Remaining</span><span class="v">${d.remaining_ah!=null?d.remaining_ah.toFixed(1)+" Ah":"—"}<span class="prov derived" title="The pack's own figure, from its internal capacity table"></span></span></div>
+    ${countedRow(d)}
     <div class="row"><span class="k">Power</span><span class="v">${fmtW(d.power_w)} W</span></div>
     <div class="row"><span class="k">Current</span><span class="v">${(d.current??0).toFixed(2)} A<span class="prov measured" title="BMS shunt — ground truth"></span></span></div>
     <div class="row"><span class="k">Voltage</span><span class="v">${(d.voltage??0).toFixed(2)} V</span></div>
