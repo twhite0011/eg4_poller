@@ -153,6 +153,19 @@ class DeriveState:
         }
 
 
+    def seed_coulomb(self, device: str, ah: float, anchor_ts: float, valid: bool) -> None:
+        """Install a count rebuilt from history (see
+        influx_query.coulomb_since_anchor, called at poller startup).
+
+        Deliberately leaves `ts`/`amps` unset: the next live poll is then
+        the first point of a fresh integration interval rather than being
+        paired with a sample from before the restart, which would integrate
+        across the downtime using a current reading from the wrong side of
+        it. The rebuild already accounted for that interval from the stored
+        series; counting it twice, with a stale endpoint, would not."""
+        self._coulomb[device] = {"ah": ah, "ts": None, "amps": None,
+                                 "anchor_ts": anchor_ts, "valid": valid}
+
     def coulomb_count(self, device: str, tick_ts: float, amps: float,
                       nominal_ah: float | None, soc: float | None,
                       cell_max_mv: float | None, reported_ah: float | None = None) -> dict:
@@ -180,7 +193,7 @@ class DeriveState:
         valid = bool(prev and prev["valid"])
         anchor_ts = prev["anchor_ts"] if prev else None
 
-        if prev is not None:
+        if prev is not None and prev["ts"] is not None:
             dt = tick_ts - prev["ts"]
             if 0 < dt <= MAX_DT_S:
                 ah += ((prev["amps"] + amps) / 2) * dt / 3600

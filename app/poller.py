@@ -795,10 +795,84 @@ class Runner:
     def stop(self):
         self._stop.set()
 
+    # Total un-sampled time a rebuilt count may contain and still be
+    # trusted. A deploy restart costs ~20-30 s of samples, which at even a
+    # 30 A bank current is under 0.3 Ah -- irrelevant. Four hours of a pack
+    # being unplugged for BMS work is not, and must not be papered over.
+    COULOMB_RESTORE_MAX_GAP_S = 300.0
+
+    async def _restore_coulomb(self):
+        """Rebuild each pack's amp-hour count from InfluxDB at startup.
+
+        The counter lives in memory, so without this every restart dropped
+        it and the pack stayed unusable until its next full charge. On a
+        system deployed to several times a day that made it almost never
+        usable -- which is a poor reason to lose a number whose inputs were
+        all written to InfluxDB as they happened. Rebuilt here instead:
+        find the last full charge, integrate current forward from it.
+
+        Best-effort by design. Influx being unreachable, or a pack with no
+        recent full charge, just leaves that pack unanchored exactly as
+        before -- the live counter then anchors it at its next full charge.
+        A failure here must never stop the poller starting.
+        """
+        ic = self.influx_cfg
+        if not ic.get("token"):
+            return
+        packs = [d for d in self.devices
+                 if (self.tags.get(d.name) or {}).get("role") == "battery"]
+        if not packs:
+            return
+        # Concurrently, and before the poll loops start: each rebuild is a
+        # couple of Influx queries over a day or so of one pack's history,
+        # and doing them in series would add their latencies to every
+        # startup for no reason.
+        await asyncio.gather(*(self._restore_one_coulomb(ic, d) for d in packs),
+                             return_exceptions=True)
+
+    async def _restore_one_coulomb(self, ic: dict, dev) -> None:
+        """One pack's rebuild. Returns quietly on anything unexpected: a
+        pack left unanchored is the pre-existing behaviour, and no failure
+        to reconstruct history is worth refusing to start the poller over."""
+        nominal = derive.last_value(self.derive_state, dev.name, "nominal_ah")
+        if not nominal:
+            # Nothing polled yet this process, so fall back to the last
+            # nominal_ah this pack reported to InfluxDB.
+            try:
+                nominal = await influx_query.last_value(
+                    self._http, ic["url"], ic["token"], ic["org"], ic["bucket"],
+                    "battery", {"device": dev.name}, "nominal_ah")
+            except Exception:
+                nominal = None
+        if not nominal:
+            return
+        try:
+            r = await influx_query.coulomb_since_anchor(
+                self._http, ic["url"], ic["token"], ic["org"], ic["bucket"],
+                dev.name, float(nominal),
+                derive.COULOMB_ANCHOR_SOC, derive.COULOMB_ANCHOR_CELL_MV,
+                derive.COULOMB_ANCHOR_NOMINAL_FRAC, derive.MAX_DT_S)
+        except Exception as e:
+            LOG.warning("coulomb restore: %s failed, will re-anchor at next "
+                        "full charge: %s", dev.name, e)
+            return
+        if r is None:
+            LOG.warning("coulomb restore: %s has no full charge in history "
+                        "-- will anchor at its next one", dev.name)
+            return
+        trusted = r["gap_s"] <= self.COULOMB_RESTORE_MAX_GAP_S
+        self.derive_state.seed_coulomb(dev.name, r["ah"], r["anchor_ts"], trusted)
+        LOG.warning("coulomb restore: %s = %.2f Ah from anchor %.1fh ago "
+                    "(%d samples, %.0fs unsampled)%s",
+                    dev.name, r["ah"], (time.time() - r["anchor_ts"]) / 3600,
+                    r["samples"], r["gap_s"],
+                    "" if trusted else " -- too much missing, left unanchored")
+
     async def run(self):
         m = self.mqtt_cfg
         async with aiohttp.ClientSession() as http:
             self._http = http
+            await self._restore_coulomb()
             while not self._stop.is_set():
                 try:
                     async with aiomqtt.Client(
