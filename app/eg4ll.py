@@ -295,6 +295,7 @@ class Eg4LlDevice:
     async def poll(self, tick_ts: float) -> dict:
         values: dict[str, Any] = {k: None for k in self.KEYS}
         ok = 0
+        link_ok = False
 
         async with self._lock:
             if self.client is None or not self.client.connected:
@@ -307,6 +308,11 @@ class Eg4LlDevice:
                 if rr.isError():
                     LOG.debug("%s: modbus error: %s", self.name, rr)
                 else:
+                    # The link answered with a well-formed frame. Whether its
+                    # CONTENTS are usable is decided below and is a separate
+                    # question -- see the fail-streak handling after this
+                    # block for why conflating the two was a real outage.
+                    link_ok = True
                     decoded = decode_block(list(rr.registers))
                     bad = implausible_reason(decoded)
                     if bad:
@@ -324,15 +330,37 @@ class Eg4LlDevice:
             except Exception as e:
                 LOG.debug("%s: read failed: %s", self.name, e)
 
-        if ok == 0:
+        # Reconnect on LINK failure only -- a timeout, a modbus exception, a
+        # vanished port. NOT on a frame we rejected as implausible: that one
+        # arrived intact over a working link, so reopening the port cannot
+        # fix it and only risks the serial handle for nothing.
+        #
+        # Conflating the two took lls_1 off the bus for four hours on
+        # 2026-10-05 (00:45-04:40 PDT, ending only because the container was
+        # restarted by hand). Three of this pack's all-zeros frames in a row
+        # tripped the streak, the reconnect ran, and every attempt after it
+        # failed in ~6 ms until the process died -- see the close() below for
+        # the second half of that failure.
+        if link_ok:
+            self._fail_streak = 0
+        else:
             self._fail_streak += 1
             if self._fail_streak >= 3:
                 LOG.warning("%s: %d failed polls, reconnecting",
                             self.name, self._fail_streak)
+                # Close before dropping the reference. Setting self.client =
+                # None on its own leaks the old client with the serial port
+                # still open: connect() re-opens by path, the kernel still
+                # has the old handle, and the new open fails instantly --
+                # permanently, since every subsequent retry leaks another.
+                # connect() does close a client it is handed, but it never
+                # saw this one, because this line had already thrown it away.
+                try:
+                    self.client.close()
+                except Exception:
+                    pass
                 self.client = None
                 self._fail_streak = 0
-        else:
-            self._fail_streak = 0
 
         return self._envelope(tick_ts, values, ok, 1, True)
 
