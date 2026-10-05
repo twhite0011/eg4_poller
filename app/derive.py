@@ -163,8 +163,11 @@ class DeriveState:
         across the downtime using a current reading from the wrong side of
         it. The rebuild already accounted for that interval from the stored
         series; counting it twice, with a stale endpoint, would not."""
+        # was_full False so a pack restored while sitting at full still takes
+        # its one legitimate anchor on the next poll, then stops.
         self._coulomb[device] = {"ah": ah, "ts": None, "amps": None,
-                                 "anchor_ts": anchor_ts, "valid": valid}
+                                 "anchor_ts": anchor_ts, "valid": valid,
+                                 "was_full": False}
 
     def coulomb_count(self, device: str, tick_ts: float, amps: float,
                       nominal_ah: float | None, soc: float | None,
@@ -203,8 +206,18 @@ class DeriveState:
         at_full_voltage = cell_max_mv is not None and cell_max_mv >= COULOMB_ANCHOR_CELL_MV
         at_full_capacity = (reported_ah is not None and nominal_ah
                             and reported_ah >= nominal_ah * COULOMB_ANCHOR_NOMINAL_FRAC)
-        anchored = (soc is not None and soc >= COULOMB_ANCHOR_SOC
-                    and (at_full_voltage or at_full_capacity) and nominal_ah)
+        is_full = bool(soc is not None and soc >= COULOMB_ANCHOR_SOC
+                       and (at_full_voltage or at_full_capacity) and nominal_ah)
+
+        # Anchor on ENTERING the full state, not for every poll spent in it.
+        # The condition stays true for a while after charging ends -- the pack
+        # reports 100% and its Ah only creeps below nominal -- so re-anchoring
+        # each tick pinned the count at nominal and silently discarded the
+        # discharge happening underneath it: the BMS figure fell while ours sat
+        # at 100.00 with an anchor age frozen at 0.0 h. Re-anchoring is correct
+        # each time the pack genuinely reaches full again, which is a rising
+        # edge, so that is what this tracks.
+        anchored = is_full and not (prev and prev.get("was_full"))
         if anchored:
             ah, valid, anchor_ts = float(nominal_ah), True, tick_ts
 
@@ -217,7 +230,8 @@ class DeriveState:
             ah = min(max(ah, 0.0), float(nominal_ah))
 
         self._coulomb[device] = {"ah": ah, "ts": tick_ts, "amps": amps,
-                                 "anchor_ts": anchor_ts, "valid": valid}
+                                 "anchor_ts": anchor_ts, "valid": valid,
+                                 "was_full": is_full}
         out = {"coulomb_remaining_ah": _r(ah, 3), "coulomb_valid": valid}
         if anchor_ts is not None:
             out["coulomb_anchor_age_h"] = _r((tick_ts - anchor_ts) / 3600, 3)
