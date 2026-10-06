@@ -1660,7 +1660,29 @@ class Runner:
             LOG.warning("charge_plan: bank Ah not available yet -- skipping this run, will retry (bank=%r packs=%r)",
                         bank, packs)
             return False, False
-        remaining_ah = bank["fields"]["remaining_ah"]
+        # Prefer our own amp-hour count over the packs' reported figure.
+        #
+        # The Cubix packs derive theirs through a factory-broken capacity
+        # table and it sticks: measured frozen at 15.49 Ah for 110 minutes
+        # on the night of 2026-10-05 while cells fell 3231 -> 3187 mV and
+        # current kept flowing, leaving each pack reporting ~10 Ah more
+        # charge than it held, right through the overnight low this planner
+        # sizes against. The count follows the shunt instead and tracked the
+        # EG4 LL-S -- whose own counter is sound -- to within 1 Ah across the
+        # same 13.6 hours, so the disagreement is theirs, not ours.
+        #
+        # Falls back to the reported figure whenever the count is not
+        # trustworthy: before its first anchor, or after a sampling gap
+        # (coulomb_valid False, see derive.DeriveState.coulomb_count). The
+        # fallback is the worse number but it is always present, and a
+        # planner that declines to run is worse than one running on the
+        # pessimistic input. Which source was used rides along in the
+        # published payload rather than being inferred downstream.
+        coulomb_ah = bank["fields"].get("coulomb_remaining_ah")
+        if bank["fields"].get("coulomb_valid") and isinstance(coulomb_ah, (int, float)):
+            remaining_ah, ah_source = coulomb_ah, "counted"
+        else:
+            remaining_ah, ah_source = bank["fields"]["remaining_ah"], "bms"
         nominal_ah = bank["fields"]["nominal_ah"]
 
         fresult = None
@@ -1869,6 +1891,9 @@ class Runner:
             "applied_a": today_breakdown["applied_a"],
             "write_ok": ok, "write_error": result.get("error"), "write_unchanged": unchanged,
             "device": dev.name, "key": cfg["key"], "ts": round(time.time(), 3),
+            "ah_source": ah_source,
+            "bank_remaining_ah_bms": bank["fields"].get("remaining_ah"),
+            "bank_remaining_ah_counted": bank["fields"].get("coulomb_remaining_ah"),
         }
         try:
             await mqtt.publish(f"{self.base_topic}/derived/charge_plan",
