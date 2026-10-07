@@ -822,9 +822,38 @@ function chargePlanCalcLines(b, bankLine, usageLine, write){
       ${usageLine}
       <div>&minus; solar (net of baseline load): ${b.solar_ah} Ah</div>
       <div style="padding-left:1em">gross ${b.solar_ah_gross} Ah (${b.solar_kwh} kWh &divide; ${b.nominal_voltage_v} V) &minus; baseline ${b.baseline_ah} Ah (${b.baseline_load_w} W &times; ${b.solar_hours} daylight h)</div>
-      <div>= needed ${b.needed_ah} Ah &divide; ${b.hours_remaining} h remaining = ${b.raw_a} A</div>
-      <div>clamped to [${b.min_a}, ${b.max_a}] A &rarr; <b>${b.applied_a} A</b></div>
+      <div>= needed ${b.needed_ah} Ah &divide; ${b.hours_remaining} h remaining = ${b.raw_a} A <span style="color:var(--muted)">at the battery</span></div>
+      ${chargePlanDeliveryLines(b)}
       <div style="margin-top:4px">${write}</div>`;
+}
+
+// The inverter does not put into the battery what its AC-charge register is
+// set to: measured over 985 samples of real overnight charging, it delivers
+// 0.9437 x request - 1.4754 A. So the planner inverts that and asks for more
+// than it wants. Shown as its own step because the register value is the
+// thing a person sees on the inverter and in the write log, and without this
+// it looks like the planner is simply asking for the wrong number.
+function chargePlanDeliveryLines(b){
+  // Older retained payloads predate the correction -- fall back to the
+  // single clamp line rather than rendering "undefined A".
+  if (b.requested_a == null || b.expected_delivered_a == null){
+    return `<div>clamped to [${b.min_a}, ${b.max_a}] A &rarr; <b>${b.applied_a} A</b></div>`;
+  }
+  const short = b.delivery_shortfall_a;
+  // Positive shortfall means the clamp bit: the register cannot be set high
+  // enough to deliver what the plan needs, so it will finish late. Worth
+  // saying outright rather than leaving someone to notice the arithmetic.
+  const capped = typeof short === "number" && short > 0.05;
+  return `
+      <div>&divide; inverter delivery (0.9437 &times; request &minus; 1.4754 A, measured)
+        &rarr; request ${b.requested_a} A</div>
+      <div>clamped to [${b.min_a}, ${b.max_a}] A &rarr; <b>${b.applied_a} A</b> written to the inverter</div>
+      <div${capped ? ` style="color:var(--warn)"` : ""}>&rarr; expected to deliver
+        <b>${b.expected_delivered_a} A</b>${
+          capped
+            ? ` &mdash; ${short.toFixed(2)} A short of the ${b.raw_a} A needed, so this will not finish in time`
+            : ` <span style="color:var(--muted)">(${short <= 0 ? (-short).toFixed(2) + " A margin" : short.toFixed(2) + " A short"})</span>`
+        }</div>`;
 }
 
 function chargePlanCalcHtml(b, isToday, cp){
