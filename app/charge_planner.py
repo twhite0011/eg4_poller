@@ -206,6 +206,59 @@ def solar_hours_for_windows(series: list[dict], today: date, windows_today: list
     return round(total, 2)
 
 
+# Delivery correction for the EG4 6000XP's AC charge current.
+#
+# What this register asks for is not what reaches the battery. Fitted
+# against 985 five-minute samples of real overnight grid charging across 19
+# distinct settings from 11 A to 56 A (R2 0.9956, RMSE 0.75 A, every
+# setting's median within 0.3 A):
+#
+#     delivered = 0.9437 x requested - 1.4754
+#
+# So a request for 54 A puts 49.5 A into the bank -- a proportional loss of
+# about 5.6% plus a fixed ~1.5 A, which is the shape of conversion
+# efficiency plus standby draw. Same character as the PV current offset
+# this project already corrects for, and measured the same way rather than
+# assumed.
+#
+# It matters because the planner's whole job is "put this many amp-hours in
+# by this time". On 2026-10-07 it needed 53.35 A average, requested 54, got
+# 49.5, and finished at 05:25 against an 05:00 target -- the deficit was
+# achievable (58 A was within max_a 60) but it asked for what it wanted
+# instead of what would produce it.
+#
+# Samples were restricted to pack_count == 3. A pack missing from the bank
+# sum under-reports current and would fit the inverter to a monitoring gap:
+# the first pass at this caught four hours of lls_1 being offline on
+# 2026-10-05 and read it as the inverter delivering 34 A when it was
+# actually delivering 51 A to a bank that was only counting two thirds of
+# itself.
+#
+# Re-fit if the inverter, the battery bank voltage, or the AC supply
+# changes materially.
+DELIVERY_SLOPE = 0.9437
+DELIVERY_INTERCEPT = -1.4754
+
+
+def request_for(delivered_a: float) -> float:
+    """The register value whose RESULT is `delivered_a` amps at the battery.
+
+    Returns 0 for a non-positive target rather than inverting the fit --
+    the intercept alone would otherwise turn "charge at 0 A" into a request
+    for 1.6 A, i.e. asking the inverter to charge when the plan says not
+    to."""
+    if delivered_a <= 0:
+        return 0.0
+    return (delivered_a - DELIVERY_INTERCEPT) / DELIVERY_SLOPE
+
+
+def delivered_for(requested_a: float) -> float:
+    """What the battery actually receives when the register is set to
+    `requested_a` -- the fit applied forwards, for reporting what a plan
+    will really do."""
+    return max(0.0, DELIVERY_SLOPE * requested_a + DELIVERY_INTERCEPT)
+
+
 def compute(remaining_ah: float, nominal_ah: float, usage_ah: float, solar_kwh: float,
             nominal_voltage_v: float, hours_remaining: float,
             min_a: float, max_a: float, baseline_load_w: float = 0.0,
@@ -250,7 +303,11 @@ def compute(remaining_ah: float, nominal_ah: float, usage_ah: float, solar_kwh: 
     # negligible. Ceiling happens BEFORE the min/max clamp, so a value
     # that rounds up past max_a still gets pulled back down to the
     # configured ceiling rather than exceeding it.
-    applied_a = min(max_a, max(min_a, math.ceil(raw_a)))
+    # raw_a is what must reach the battery; the register has to be asked for
+    # more than that. Ceiling AFTER the correction, so rounding up buys a
+    # margin on the delivered figure rather than on the request.
+    requested_a = request_for(raw_a)
+    applied_a = min(max_a, max(min_a, math.ceil(requested_a)))
     return {
         "remaining_ah": round(remaining_ah, 2),
         "nominal_ah": round(nominal_ah, 2),
@@ -266,6 +323,9 @@ def compute(remaining_ah: float, nominal_ah: float, usage_ah: float, solar_kwh: 
         "needed_ah": round(needed_ah, 2),
         "hours_remaining": round(hours_remaining, 2),
         "raw_a": round(raw_a, 2),
+        "requested_a": round(requested_a, 2),
+        "expected_delivered_a": round(delivered_for(applied_a), 2),
+        "delivery_shortfall_a": round(raw_a - delivered_for(applied_a), 2),
         "min_a": min_a,
         "max_a": max_a,
         "applied_a": applied_a,
@@ -315,7 +375,9 @@ def compute_target(remaining_ah: float, nominal_ah: float, target_pct: float,
     solar_ah = max(0.0, solar_ah_gross - baseline_ah)
     needed_ah = deficit_ah - solar_ah
     raw_a = needed_ah / hours_remaining if hours_remaining > 0 else 0.0
-    applied_a = min(max_a, max(min_a, math.ceil(raw_a)))
+    # Same delivery correction as compute() -- see request_for above.
+    requested_a = request_for(raw_a)
+    applied_a = min(max_a, max(min_a, math.ceil(requested_a)))
     return {
         "remaining_ah": round(remaining_ah, 2),
         "nominal_ah": round(nominal_ah, 2),
@@ -332,6 +394,9 @@ def compute_target(remaining_ah: float, nominal_ah: float, target_pct: float,
         "needed_ah": round(needed_ah, 2),
         "hours_remaining": round(hours_remaining, 2),
         "raw_a": round(raw_a, 2),
+        "requested_a": round(requested_a, 2),
+        "expected_delivered_a": round(delivered_for(applied_a), 2),
+        "delivery_shortfall_a": round(raw_a - delivered_for(applied_a), 2),
         "min_a": min_a,
         "max_a": max_a,
         "applied_a": applied_a,
