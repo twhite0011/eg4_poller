@@ -220,15 +220,22 @@ footer{margin-top:14px;font-family:var(--mono);font-size:10.5px;color:var(--dim)
     </div>
     <!-- Was a hand-drawn SVG of today only. Grafana instead, for the two
          things the SVG could not do: yesterday's curve for comparison, and
-         a hover readout of every series at a given hour. Its range runs
-         from now-36h to now+12h -- deliberately into the future, because
+         a hover readout of every series at a given hour. Range runs
+         now-36h to now+12h -- deliberately into the future, because
          forecast_hourly carries hours that have not happened yet and
          seeing them beside what actually arrived is the point.
-         &kiosk keeps the dashboard's own time picker, so the window is
-         adjustable here rather than fixed. See
+
+         d-solo, not a /d/ dashboard embed with &kiosk: kiosk still renders
+         the dashboard's time-picker row above the panel, so the content was
+         taller than the frame and the tile scrolled instead of showing the
+         chart. d-solo renders the panel alone and scales it to whatever
+         height the frame has, which is what a fixed-height tile needs. The
+         cost is losing the time picker -- the range is what the src says.
+         The full dashboard with its picker is still one click away at
+         /grafana/d/pv-forecast/. See
          grafana/provisioning/dashboards/json/pv_forecast.json. -->
-    <iframe id="fcFrame" class="chart" style="height:300px;border:0"
-      src="/grafana/d/pv-forecast/pv-forecast?orgId=1&kiosk&theme=dark&from=now-36h&to=now%2B12h"
+    <iframe id="fcFrame" class="chart" style="height:340px;border:0;display:block"
+      src="/grafana/d-solo/pv-forecast/pv-forecast?orgId=1&panelId=1&theme=dark&from=now-36h&to=now%2B12h"
       loading="lazy" title="PV forecast versus actual"></iframe>
     <div class="legend2">
       <div style="margin-left:auto" id="fcNote"></div>
