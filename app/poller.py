@@ -716,6 +716,8 @@ class Runner:
         self._stop = asyncio.Event()
         self.derive_state = derive.DeriveState()
         self._http: aiohttp.ClientSession | None = None  # set in run()
+        # Background retries of the amp-hour rebuild; see _restore_coulomb.
+        self._coulomb_retry_task: asyncio.Future | None = None
         # Last successful forecast.model() result, set at the end of each
         # _forecast_loop iteration -- _charge_plan_loop's continuous preview
         # reads this instead of hitting Open-Meteo itself every tick, since
@@ -800,6 +802,11 @@ class Runner:
     # 30 A bank current is under 0.3 Ah -- irrelevant. Four hours of a pack
     # being unplugged for BMS work is not, and must not be papered over.
     COULOMB_RESTORE_MAX_GAP_S = 300.0
+    # Attempts and spacing for the rebuild above. Covers InfluxDB taking its
+    # time to accept queries when the whole stack restarts together, without
+    # retrying so long that a genuinely absent anchor keeps the task alive.
+    COULOMB_RESTORE_ATTEMPTS = 6
+    COULOMB_RESTORE_RETRY_S = 10
 
     async def _restore_coulomb(self):
         """Rebuild each pack's amp-hour count from InfluxDB at startup.
@@ -811,29 +818,104 @@ class Runner:
         all written to InfluxDB as they happened. Rebuilt here instead:
         find the last full charge, integrate current forward from it.
 
-        Best-effort by design. Influx being unreachable, or a pack with no
-        recent full charge, just leaves that pack unanchored exactly as
-        before -- the live counter then anchors it at its next full charge.
-        A failure here must never stop the poller starting.
+        Best-effort by design, but not one-shot. A pack with no recent
+        full charge is simply left unanchored as before -- the live counter
+        anchors it at its next one -- while a pack whose rebuild could not
+        be *reached* is retried in the background. A failure here must
+        never stop the poller starting, and must never delay it either,
+        which is why only the first attempt is awaited.
         """
         ic = self.influx_cfg
         if not ic.get("token"):
+            LOG.warning("coulomb restore: no InfluxDB token, counters start "
+                        "from zero and anchor at their next full charge")
             return
         packs = [d for d in self.devices
                  if (self.tags.get(d.name) or {}).get("role") == "battery"]
         if not packs:
+            LOG.warning("coulomb restore: no battery devices configured")
             return
-        # Concurrently, and before the poll loops start: each rebuild is a
-        # couple of Influx queries over a day or so of one pack's history,
-        # and doing them in series would add their latencies to every
-        # startup for no reason.
-        await asyncio.gather(*(self._restore_one_coulomb(ic, d) for d in packs),
-                             return_exceptions=True)
 
-    async def _restore_one_coulomb(self, ic: dict, dev) -> None:
-        """One pack's rebuild. Returns quietly on anything unexpected: a
-        pack left unanchored is the pre-existing behaviour, and no failure
-        to reconstruct history is worth refusing to start the poller over."""
+        # Retried, because the common restart is the whole compose stack
+        # coming up at once and InfluxDB is not accepting queries for the
+        # first few seconds of that. On 2026-10-11 every container started
+        # within 93 ms of the others, the restore ran ~2.5 s later against
+        # an Influx that was still booting, every query failed, and all
+        # three packs spent the day counting up from zero -- reading 6 Ah
+        # at 82% SOC -- because this only ever got one attempt.
+        # Concurrently: each rebuild is a couple of Influx queries over a
+        # day or so of one pack's history, and doing them in series would
+        # add their latencies to every startup for no reason.
+        pending = await self._try_restore(ic, packs)
+        if pending:
+            # Retried, because the usual restart is the whole compose stack
+            # coming up at once, and InfluxDB is not accepting queries for
+            # the first seconds of that. On 2026-10-11 every container
+            # started within 93 ms of the others, this ran ~2.5 s later
+            # against an Influx still booting, every query failed, and all
+            # three packs spent the day counting up from zero -- reading
+            # 6 Ah at 82% SOC -- because it only ever got one attempt.
+            # Backgrounded so a slow or absent Influx delays nothing.
+            self._coulomb_retry_task = asyncio.ensure_future(
+                self._retry_restore(ic, pending))
+
+    async def _try_restore(self, ic: dict, packs: list) -> list:
+        """One pass over `packs`. Returns those worth another attempt."""
+        results = await asyncio.gather(
+            *(self._restore_one_coulomb(ic, d) for d in packs),
+            return_exceptions=True)
+        pending = []
+        for dev, r in zip(packs, results):
+            if isinstance(r, BaseException):
+                LOG.warning("coulomb restore: %s raised %s: %s",
+                            dev.name, type(r).__name__, r)
+                pending.append(dev)
+            elif r is False:
+                pending.append(dev)
+        return pending
+
+    async def _retry_restore(self, ic: dict, pending: list):
+        """Keep retrying the packs that could not be reached, then stop.
+
+        Bounded: a handful of attempts covers a stack restart, and past
+        that the live counter's own anchoring is the right answer anyway.
+        """
+        for attempt in range(2, self.COULOMB_RESTORE_ATTEMPTS + 1):
+            LOG.warning("coulomb restore: %s unresolved, retrying in %ds "
+                        "(attempt %d/%d)",
+                        ", ".join(d.name for d in pending),
+                        self.COULOMB_RESTORE_RETRY_S, attempt,
+                        self.COULOMB_RESTORE_ATTEMPTS)
+            try:
+                await asyncio.sleep(self.COULOMB_RESTORE_RETRY_S)
+            except asyncio.CancelledError:
+                return
+            pending = await self._try_restore(ic, pending)
+            if not pending:
+                return
+        LOG.warning("coulomb restore: giving up on %s -- they will anchor at "
+                    "their next full charge",
+                    ", ".join(d.name for d in pending))
+
+    async def _restore_one_coulomb(self, ic: dict, dev) -> bool:
+        """One pack's rebuild. Never raises on a failed rebuild -- a pack
+        left unanchored is the pre-existing behaviour, and no failure to
+        reconstruct history is worth refusing to start the poller over.
+
+        Returns True once this pack is settled (seeded, or known to have no
+        anchor to seed from) and False if the attempt failed in a way a
+        retry could fix, which is what drives the retry loop above. Every
+        path says why in the log: this returning in silence is exactly
+        what made the 2026-10-11 startup race take a morning to find."""
+        # A live full charge beats anything reconstructed from history, so
+        # don't let a late retry overwrite one. seed_coulomb() leaves
+        # was_full False, so it being set means a real poll anchored it.
+        st = (self.derive_state._coulomb or {}).get(dev.name) or {}
+        if st.get("was_full"):
+            LOG.warning("coulomb restore: %s anchored itself at a full charge "
+                        "while this was retrying -- keeping the live count", dev.name)
+            return True
+
         nominal = derive.last_value(self.derive_state, dev.name, "nominal_ah")
         if not nominal:
             # Nothing polled yet this process, so fall back to the last
@@ -842,10 +924,14 @@ class Runner:
                 nominal = await influx_query.last_value(
                     self._http, ic["url"], ic["token"], ic["org"], ic["bucket"],
                     "battery", {"device": dev.name}, "nominal_ah")
-            except Exception:
-                nominal = None
+            except Exception as e:
+                LOG.warning("coulomb restore: %s nominal_ah lookup failed "
+                            "(%s: %s)", dev.name, type(e).__name__, e)
+                return False
         if not nominal:
-            return
+            LOG.warning("coulomb restore: %s has no nominal_ah on record yet "
+                        "-- nothing to size a count against", dev.name)
+            return False
         try:
             r = await influx_query.coulomb_since_anchor(
                 self._http, ic["url"], ic["token"], ic["org"], ic["bucket"],
@@ -853,13 +939,13 @@ class Runner:
                 derive.COULOMB_ANCHOR_SOC, derive.COULOMB_ANCHOR_CELL_MV,
                 derive.COULOMB_ANCHOR_NOMINAL_FRAC, derive.MAX_DT_S)
         except Exception as e:
-            LOG.warning("coulomb restore: %s failed, will re-anchor at next "
-                        "full charge: %s", dev.name, e)
-            return
+            LOG.warning("coulomb restore: %s rebuild query failed (%s: %s)",
+                        dev.name, type(e).__name__, e)
+            return False
         if r is None:
             LOG.warning("coulomb restore: %s has no full charge in history "
                         "-- will anchor at its next one", dev.name)
-            return
+            return True      # settled: retrying cannot conjure an anchor
         trusted = r["gap_s"] <= self.COULOMB_RESTORE_MAX_GAP_S
         self.derive_state.seed_coulomb(dev.name, r["ah"], r["anchor_ts"], trusted)
         LOG.warning("coulomb restore: %s = %.2f Ah from anchor %.1fh ago "
@@ -867,6 +953,7 @@ class Runner:
                     dev.name, r["ah"], (time.time() - r["anchor_ts"]) / 3600,
                     r["samples"], r["gap_s"],
                     "" if trusted else " -- too much missing, left unanchored")
+        return True
 
     async def run(self):
         m = self.mqtt_cfg
@@ -930,6 +1017,11 @@ class Runner:
                         await asyncio.wait_for(self._stop.wait(), timeout=5)
                     except asyncio.TimeoutError:
                         pass
+            # Before the HTTP session this borrows closes under it.
+            t = self._coulomb_retry_task
+            if t is not None and not t.done():
+                t.cancel()
+                await asyncio.gather(t, return_exceptions=True)
 
     async def _commands(self, mqtt):
         """Listen on <base>/<device>/set and apply validated writes.
