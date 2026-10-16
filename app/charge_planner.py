@@ -10,7 +10,12 @@ The formula (worked out by hand first, this just automates it):
                                                     (gross_solar_ah: the
                                                      forecast's raw PV
                                                      production, converted
-                                                     to Ah; baseline_load_ah:
+                                                     to Ah and then scaled
+                                                     by PV_TO_BATTERY_EFF
+                                                     -- only ~89% of what
+                                                     the panels make
+                                                     reaches the pack;
+                                                     baseline_load_ah:
                                                      the inverter/house's own
                                                      steady draw over the
                                                      DAYLIGHT hours only, not
@@ -239,6 +244,40 @@ def solar_hours_for_windows(series: list[dict], today: date, windows_today: list
 DELIVERY_SLOPE = 0.9437
 DELIVERY_INTERCEPT = -1.4754
 
+# Fraction of PV input power that actually reaches the battery. The solar
+# forecast predicts power at the PV terminals (app/forecast.py's EFF is
+# fitted against pv_total_w_corrected), but MPPT and conversion take their
+# cut before any of it becomes amp-hours in the pack, so crediting forecast
+# kWh straight into the bank over-counts by this much.
+#
+# Measured, not assumed. Regressed over 2708 clean five-minute samples
+# (Sep 25 - Oct 16 2026: all three packs reporting so the bank sum is
+# honest, loads bypassed, net charging), against the BMS shunts rather than
+# the inverter's own battery_charge_w -- which is no use here, because the
+# inverter DERIVES it as pv + ac_charge and so reports the overhead as
+# zero by construction:
+#
+#   bank_charge_W = 0.8876 x pv_W + 0.9469 x ac_charge_W - 56.5
+#                                               RMSE 7.7 W
+#
+# Three distinct overheads, and worth knowing which lives where:
+#   - 0.9469 on the grid path is DELIVERY_SLOPE above, independently
+#     refound (0.9437 from 985 overnight samples). Same hardware.
+#   - the 56.5 W fixed term is standby and fans, and is carried by
+#     DELIVERY_INTERCEPT (-1.4754 A = 76 W at 51.2 V), which the overnight
+#     fit folded in. So it is already accounted for in any plan that asks
+#     for grid amps at all -- adding it here too would double-count it.
+#   - 0.8876 on the PV path is this constant, and it was accounted for
+#     NOWHERE until now. It is a bigger loss than the grid path's, which
+#     is the opposite of what one might guess.
+#
+# The one gap left: a window whose plan lands at exactly 0 grid amps gets
+# no intercept, so the 57 W fixed overhead goes unmodelled for those hours
+# -- about 4.5 Ah across a 4-hour window. The hourly recomputes absorb it,
+# since each one re-reads the real remaining_ah and sees the shortfall as a
+# larger deficit. Deliberately not modelled twice to chase it.
+PV_TO_BATTERY_EFF = 0.8876
+
 
 def request_for(delivered_a: float) -> float:
     """The register value whose RESULT is `delivered_a` amps at the battery.
@@ -278,15 +317,38 @@ def compute(remaining_ah: float, nominal_ah: float, usage_ah: float, solar_kwh: 
     contribution and undercharges by exactly that gap.
 
     THAT PREMISE DOES NOT HOLD ON THIS INVERTER, so the configured value
-    should be 0. Measured across 61 charge-window hours (Oct 2026): while a
-    charge window is active the 6000XP runs the loads on grid bypass --
-    eps_power reads 0 W and battery_charge_w equals pv_total_w_corrected +
-    ac_charge_power to within 2% every hour -- so every watt of PV reaches
-    the battery and the house draws from the grid alongside it. Subtracting
-    a baseline here removes solar credit that solar really does deliver,
-    which makes the plan buy grid amps it doesn't need and fill the bank
-    EARLY. The knob is kept because the premise is true of plenty of other
-    inverters and charge-priority settings, not because it applies here. Subtracted as Ah
+    should be 0 -- but read the rest of this before concluding the overhead
+    it describes is being ignored, because it is NOT.
+
+    The house-load part genuinely doesn't apply. While a charge window is
+    active the 6000XP runs the loads on grid bypass: eps_power reads 0 W
+    and the grid draw exceeds ac_charge_power by the house load, so solar
+    is not serving the house and there is no house load to deduct from it.
+    Outside a charge window PV does serve the loads first -- but
+    solar_hours_for_windows() only ever counts in-window hours, so those
+    hours never reach this calculation.
+
+    The inverter's OWN overhead -- standby, fans, and the conversion losses
+    on both the PV and the grid path -- is a different thing, it is real,
+    and it is accounted for twice over elsewhere rather than here:
+    PV_TO_BATTERY_EFF for the 11% lost between panel and pack, and
+    DELIVERY_SLOPE/DELIVERY_INTERCEPT for the 5% plus ~76 W on the grid
+    path. Putting it in this term as well would double-count it.
+
+    One claim this docstring used to make, now retracted: that
+    battery_charge_w matching pv_total_w_corrected + ac_charge_power to
+    within 2% proved all of the PV reaches the battery. It proves nothing
+    of the kind -- the inverter DERIVES battery_charge_w as pv + ac_charge,
+    so that identity holds by construction and reports the overhead as
+    zero no matter how large it is. Against the BMS shunts, which are
+    independent, the bank actually receives about 82% of pv + ac_charge.
+    Measure this sort of thing against the packs, never against the
+    inverter's own arithmetic.
+
+    Finally, the direction, since it is counter-intuitive: raising this
+    CUTS the solar credit, so the plan requests MORE grid amps and the
+    bank fills EARLIER. It is not a way to compensate for solar being
+    under-forecast; for that, fix EFF/HORIZON in app/forecast.py. Subtracted as Ah
     over `solar_hours` -- the count of hours solar actually forecasts
     nonzero production (see charge_planner.solar_hours_for_windows), NOT
     hours_remaining. A charge window commonly spans nighttime hours where
@@ -302,7 +364,10 @@ def compute(remaining_ah: float, nominal_ah: float, usage_ah: float, solar_kwh: 
     is measured Ah drawn from the battery, not derived from this load
     figure)."""
     deficit_ah = max(0.0, nominal_ah - remaining_ah)
-    solar_ah_gross = (solar_kwh * 1000 / nominal_voltage_v) if nominal_voltage_v else 0.0
+    # Forecast kWh is production at the PANELS; only PV_TO_BATTERY_EFF of it
+    # survives MPPT and conversion to become amp-hours in the pack.
+    solar_ah_pv = (solar_kwh * 1000 / nominal_voltage_v) if nominal_voltage_v else 0.0
+    solar_ah_gross = solar_ah_pv * PV_TO_BATTERY_EFF
     baseline_ah = ((baseline_load_w * solar_hours) / nominal_voltage_v) if nominal_voltage_v else 0.0
     solar_ah = max(0.0, solar_ah_gross - baseline_ah)
     needed_ah = deficit_ah + usage_ah - solar_ah
@@ -328,6 +393,8 @@ def compute(remaining_ah: float, nominal_ah: float, usage_ah: float, solar_kwh: 
         "nominal_voltage_v": nominal_voltage_v,
         "baseline_load_w": baseline_load_w,
         "solar_hours": solar_hours,
+        "solar_ah_pv": round(solar_ah_pv, 2),
+        "pv_to_battery_eff": PV_TO_BATTERY_EFF,
         "solar_ah_gross": round(solar_ah_gross, 2),
         "baseline_ah": round(baseline_ah, 2),
         "solar_ah": round(solar_ah, 2),
@@ -381,7 +448,10 @@ def compute_target(remaining_ah: float, nominal_ah: float, target_pct: float,
     begins, so there is nothing of it to estimate or subtract here."""
     target_ah = nominal_ah * (target_pct / 100)
     deficit_ah = max(0.0, target_ah - remaining_ah)
-    solar_ah_gross = (solar_kwh * 1000 / nominal_voltage_v) if nominal_voltage_v else 0.0
+    # Forecast kWh is production at the PANELS; only PV_TO_BATTERY_EFF of it
+    # survives MPPT and conversion to become amp-hours in the pack.
+    solar_ah_pv = (solar_kwh * 1000 / nominal_voltage_v) if nominal_voltage_v else 0.0
+    solar_ah_gross = solar_ah_pv * PV_TO_BATTERY_EFF
     baseline_ah = ((baseline_load_w * solar_hours) / nominal_voltage_v) if nominal_voltage_v else 0.0
     solar_ah = max(0.0, solar_ah_gross - baseline_ah)
     needed_ah = deficit_ah - solar_ah
@@ -399,6 +469,8 @@ def compute_target(remaining_ah: float, nominal_ah: float, target_pct: float,
         "nominal_voltage_v": nominal_voltage_v,
         "baseline_load_w": baseline_load_w,
         "solar_hours": solar_hours,
+        "solar_ah_pv": round(solar_ah_pv, 2),
+        "pv_to_battery_eff": PV_TO_BATTERY_EFF,
         "solar_ah_gross": round(solar_ah_gross, 2),
         "baseline_ah": round(baseline_ah, 2),
         "solar_ah": round(solar_ah, 2),

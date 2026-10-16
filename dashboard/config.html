@@ -204,7 +204,7 @@ input::placeholder{color:var(--dim);font-style:italic}
     <div class="field"><label>Nominal pack voltage</label><input id="cpVolt" type="number" step="0.1" placeholder="e.g. 51.2"></div>
     <div class="field"><label>Baseline load (W)</label><input id="cpBaseline" type="number" step="1" placeholder="0"></div>
   </div>
-  <div class="sub" style="margin:2px 0 10px">Baseline load is the house draw assumed to be served from solar <em>before</em> any surplus reaches the battery. <strong>On this system it should be 0.</strong> Measured over 61 charge-window hours, the loads run on grid bypass while a charge window is active (load output reads 0 W and battery charge = PV + AC charge exactly), so solar never serves the house here and there is nothing to subtract. Note the direction: raising this <em>cuts</em> the solar credit, so the plan asks for <em>more</em> grid amps and the bank fills <em>earlier</em> -- it is not a way to compensate for an under-forecast of solar. If solar looks under-forecast, fix EFF/HORIZON in app/forecast.py instead.</div>
+  <div class="sub" style="margin:2px 0 10px">Baseline load is the <em>house</em> draw assumed to be served from solar before any surplus reaches the battery. <strong>On this system it should be 0</strong> &mdash; while a charge window is active the inverter runs the loads on grid bypass (load output reads 0 W, and grid draw exceeds the AC charge by the house load), so solar is not serving the house during the only hours this calculation covers.<br><br>The <em>inverter's own</em> overhead &mdash; standby, fans, and AC&rarr;DC / MPPT conversion &mdash; is a different thing, it is real, and it is already accounted for: &times;0.8876 on the solar path (shown in the calculation above) and the delivery correction's &times;0.9437 &minus; 1.4754 A on the grid path, both fitted against the BMS shunts. Putting it here as well would double-count it.<br><br>Note the direction, since it is counter-intuitive: raising this <em>cuts</em> the solar credit, so the plan asks for <em>more</em> grid amps and the bank fills <em>earlier</em>. It is not a way to compensate for solar being under-forecast &mdash; for that, fix EFF/HORIZON in app/forecast.py.</div>
   <div class="grid" style="margin-bottom:10px">
     <div class="field"><label>Protected-usage window start</label><div id="cpUsageStart"></div></div>
     <div class="field"><label>Protected-usage window end</label><div id="cpUsageEnd"></div></div>
@@ -821,7 +821,8 @@ function chargePlanCalcLines(b, bankLine, usageLine, write){
       <div>${bankLine}</div>
       ${usageLine}
       <div>&minus; solar (net of baseline load): ${b.solar_ah} Ah</div>
-      <div style="padding-left:1em">gross ${b.solar_ah_gross} Ah (${b.solar_kwh} kWh &divide; ${b.nominal_voltage_v} V) &minus; baseline ${b.baseline_ah} Ah (${b.baseline_load_w} W &times; ${b.solar_hours} daylight h)</div>
+      <div style="padding-left:1em">at the panels ${b.solar_ah_pv} Ah (${b.solar_kwh} kWh &divide; ${b.nominal_voltage_v} V) &times; ${b.pv_to_battery_eff} into the pack = ${b.solar_ah_gross} Ah &minus; baseline ${b.baseline_ah} Ah (${b.baseline_load_w} W &times; ${b.solar_hours} daylight h)</div>
+      <div style="padding-left:1em;opacity:.75">the &times;${b.pv_to_battery_eff} is measured MPPT/conversion loss between panel and pack &mdash; the forecast predicts panel output, not what arrives in the battery</div>
       <div>= needed ${b.needed_ah} Ah &divide; ${b.hours_remaining} h remaining = ${b.raw_a} A <span style="color:var(--muted)">at the battery</span></div>
       ${chargePlanDeliveryLines(b)}
       <div style="margin-top:4px">${write}</div>`;
