@@ -15,7 +15,7 @@
       "title": "PV power \u2014 forecast vs actual",
       "description": "Forecast is one modelled point per hour (app/forecast.py), including hours still ahead; actual is the inverter's corrected PV power. Cloud cover is the forecast's own, on the right axis.",
       "gridPos": {
-        "h": 11,
+        "h": 10,
         "w": 24,
         "x": 0,
         "y": 0

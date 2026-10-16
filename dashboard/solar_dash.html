@@ -225,17 +225,16 @@ footer{margin-top:14px;font-family:var(--mono);font-size:10.5px;color:var(--dim)
          forecast_hourly carries hours that have not happened yet and
          seeing them beside what actually arrived is the point.
 
-         d-solo, not a /d/ dashboard embed with &kiosk: kiosk still renders
-         the dashboard's time-picker row above the panel, so the content was
-         taller than the frame and the tile scrolled instead of showing the
-         chart. d-solo renders the panel alone and scales it to whatever
-         height the frame has, which is what a fixed-height tile needs. The
-         cost is losing the time picker -- the range is what the src says.
-         The full dashboard with its picker is still one click away at
-         /grafana/d/pv-forecast/. See
-         grafana/provisioning/dashboards/json/pv_forecast.json. -->
-    <iframe id="fcFrame" class="chart" style="height:340px;border:0;display:block"
-      src="/grafana/d-solo/pv-forecast/pv-forecast?orgId=1&panelId=1&theme=dark&from=now-36h&to=now%2B12h"
+         Full dashboard embed with a bare &kiosk, same as the energy
+         overview tile below: kiosk hides the nav chrome but keeps the
+         time-range picker and refresh control, so the window can be
+         widened or narrowed here. That picker row costs height, which is
+         what made an earlier version of this tile scroll -- the panel was
+         h 11 inside a 340px frame. It is h 10 now in a 470px frame, the
+         same pairing the overview tile uses without scrolling; change the
+         two together. See grafana/provisioning/dashboards/json/pv_forecast.json. -->
+    <iframe id="fcFrame" class="chart" style="border:0;width:100%;height:470px;display:block"
+      src="/grafana/d/pv-forecast/pv-forecast?orgId=1&kiosk&theme=dark&from=now-36h&to=now%2B12h"
       loading="lazy" title="PV forecast versus actual"></iframe>
     <div class="legend2">
       <div style="margin-left:auto" id="fcNote"></div>
