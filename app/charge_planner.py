@@ -275,7 +275,18 @@ def compute(remaining_ah: float, nominal_ah: float, usage_ah: float, solar_kwh: 
     solar FIRST before any surplus reaches the battery -- the solar
     forecast is gross PV production, not what's left over for charging, so
     without this correction the plan always overestimates solar's
-    contribution and undercharges by exactly that gap. Subtracted as Ah
+    contribution and undercharges by exactly that gap.
+
+    THAT PREMISE DOES NOT HOLD ON THIS INVERTER, so the configured value
+    should be 0. Measured across 61 charge-window hours (Oct 2026): while a
+    charge window is active the 6000XP runs the loads on grid bypass --
+    eps_power reads 0 W and battery_charge_w equals pv_total_w_corrected +
+    ac_charge_power to within 2% every hour -- so every watt of PV reaches
+    the battery and the house draws from the grid alongside it. Subtracting
+    a baseline here removes solar credit that solar really does deliver,
+    which makes the plan buy grid amps it doesn't need and fill the bank
+    EARLY. The knob is kept because the premise is true of plenty of other
+    inverters and charge-priority settings, not because it applies here. Subtracted as Ah
     over `solar_hours` -- the count of hours solar actually forecasts
     nonzero production (see charge_planner.solar_hours_for_windows), NOT
     hours_remaining. A charge window commonly spans nighttime hours where
