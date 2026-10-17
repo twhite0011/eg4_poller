@@ -1778,17 +1778,39 @@ class Runner:
         nominal_ah = bank["fields"]["nominal_ah"]
 
         fresult = None
-        try:
-            lat, lon = self.site_cfg.get("lat"), self.site_cfg.get("lon")
-            if write and lat is not None and lon is not None:
-                tz_name = self.site_cfg.get("tz") or "UTC"
-                raw = await forecast.fetch_raw(self._http, lat, lon, tz_name)
-                fresult = forecast.model(raw, tz_name)
-                self._last_forecast = fresult   # keep the preview's cache fresh too
-            elif not write:
+        lat, lon = self.site_cfg.get("lat"), self.site_cfg.get("lon")
+        if write and lat is not None and lon is not None:
+            tz_name = self.site_cfg.get("tz") or "UTC"
+            # A few quick retries, then the forecast the 15-minute loop
+            # already holds, and only then zero. Treating solar as zero is
+            # the most expensive way to be wrong: on 2026-10-17 a single
+            # Open-Meteo 503 at midnight priced a whole 14-hour weekend
+            # window as if no sun would rise, asked for 18 A instead of
+            # ~15, and put ~28 Ah more into the bank by 10:00 than solar
+            # needed it to -- while a forecast fetched minutes earlier sat
+            # unused in self._last_forecast. The cached series carries
+            # absolute timestamps and at least 48 h ahead, so a copy up to
+            # an hour or so old describes today's window perfectly well.
+            for attempt in range(3):
+                try:
+                    raw = await forecast.fetch_raw(self._http, lat, lon, tz_name)
+                    fresult = forecast.model(raw, tz_name)
+                    self._last_forecast = fresult   # keep the preview's cache fresh too
+                    break
+                except Exception as e:
+                    LOG.warning("charge_plan: forecast fetch attempt %d/3 failed: %s",
+                                attempt + 1, e)
+                    if attempt < 2:
+                        await asyncio.sleep(10)
+            if fresult is None and self._last_forecast is not None:
                 fresult = self._last_forecast
-        except Exception as e:
-            LOG.warning("charge_plan: forecast fetch failed, treating solar as 0: %s", e)
+                LOG.warning("charge_plan: using the forecast cached by the "
+                            "15-minute loop instead of a fresh fetch")
+            if fresult is None:
+                LOG.warning("charge_plan: no forecast available at all, "
+                            "treating solar as 0")
+        elif not write:
+            fresult = self._last_forecast
 
         today_kind = automation.day_kind(today, holidays)
         target_pcts = cfg.get("window1_target_pct") or {}

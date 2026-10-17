@@ -391,7 +391,11 @@ def compute(remaining_ah: float, nominal_ah: float, usage_ah: float, solar_kwh: 
         "usage_ah": round(usage_ah, 2),
         "solar_kwh": round(solar_kwh, 3),
         "nominal_voltage_v": nominal_voltage_v,
-        "baseline_load_w": baseline_load_w,
+        # Published as an int: the charge_plan column has held integers
+        # since this field existed, and Influx rejects the WHOLE point on a
+        # type change -- a configured 0 arriving as 0.0 silently dropped
+        # every plan breakdown from 2026-10-16 until this was fixed.
+        "baseline_load_w": int(round(baseline_load_w)),
         "solar_hours": solar_hours,
         "solar_ah_pv": round(solar_ah_pv, 2),
         "pv_to_battery_eff": PV_TO_BATTERY_EFF,
@@ -467,7 +471,11 @@ def compute_target(remaining_ah: float, nominal_ah: float, target_pct: float,
         "deficit_ah": round(deficit_ah, 2),
         "solar_kwh": round(solar_kwh, 3),
         "nominal_voltage_v": nominal_voltage_v,
-        "baseline_load_w": baseline_load_w,
+        # Published as an int: the charge_plan column has held integers
+        # since this field existed, and Influx rejects the WHOLE point on a
+        # type change -- a configured 0 arriving as 0.0 silently dropped
+        # every plan breakdown from 2026-10-16 until this was fixed.
+        "baseline_load_w": int(round(baseline_load_w)),
         "solar_hours": solar_hours,
         "solar_ah_pv": round(solar_ah_pv, 2),
         "pv_to_battery_eff": PV_TO_BATTERY_EFF,
