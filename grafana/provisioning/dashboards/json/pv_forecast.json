@@ -4,10 +4,10 @@
   "timezone": "browser",
   "editable": true,
   "time": {
-    "from": "now-36h",
-    "to": "now+12h"
+    "from": "now/d",
+    "to": "now/d"
   },
-  "refresh": "5m",
+  "refresh": "1m",
   "panels": [
     {
       "id": 1,

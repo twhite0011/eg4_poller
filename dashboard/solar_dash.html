@@ -220,10 +220,11 @@ footer{margin-top:14px;font-family:var(--mono);font-size:10.5px;color:var(--dim)
     </div>
     <!-- Was a hand-drawn SVG of today only. Grafana instead, for the two
          things the SVG could not do: yesterday's curve for comparison, and
-         a hover readout of every series at a given hour. Range runs
-         now-36h to now+12h -- deliberately into the future, because
-         forecast_hourly carries hours that have not happened yet and
-         seeing them beside what actually arrived is the point.
+         a hover readout of every series at a given hour. Opens on
+         "Today" (now/d to now/d, the whole calendar day including the
+         hours still ahead, so the forecast for the rest of the day sits
+         beside what has already arrived) with a 1-minute refresh; the
+         picker widens it to yesterday or further when wanted.
 
          Full dashboard embed with a bare &kiosk, same as the energy
          overview tile below: kiosk hides the nav chrome but keeps the
@@ -234,7 +235,7 @@ footer{margin-top:14px;font-family:var(--mono);font-size:10.5px;color:var(--dim)
          same pairing the overview tile uses without scrolling; change the
          two together. See grafana/provisioning/dashboards/json/pv_forecast.json. -->
     <iframe id="fcFrame" class="chart" style="border:0;width:100%;height:470px;display:block"
-      src="/grafana/d/pv-forecast/pv-forecast?orgId=1&kiosk&theme=dark&from=now-36h&to=now%2B12h"
+      src="/grafana/d/pv-forecast/pv-forecast?orgId=1&kiosk&theme=dark&from=now%2Fd&to=now%2Fd&refresh=1m"
       loading="lazy" title="PV forecast versus actual"></iframe>
     <div class="legend2">
       <div style="margin-left:auto" id="fcNote"></div>
