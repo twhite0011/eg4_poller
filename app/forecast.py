@@ -301,13 +301,18 @@ def model(raw: dict, tz: str) -> dict:
 
     # Current and next-hour values for the live dashboard. Open-Meteo's
     # 14:00 row is the average over 13:00-14:00, so "now" falls in the row
-    # whose timestamp is the END of the current hour.
+    # whose timestamp is the END of the current hour: the first one after
+    # now. The next hour is the row after that.
     cur = nxt = None
     for i, p in enumerate(series):
-        if p["dt"] <= now and (i + 1 >= len(series) or series[i + 1]["dt"] > now):
-            cur = p
-            nxt = series[i + 1] if i + 1 < len(series) else None
+        if p["dt"] > now:
+            if p["dt"] - now <= timedelta(hours=1):
+                cur = p
+                nxt = series[i + 1] if i + 1 < len(series) else None
             break
+    # Cloud cover and air temperature are instantaneous AT their timestamp,
+    # not hourly means, so for those "now" is the latest row already reached.
+    inst = next((p for p in reversed(series) if p["dt"] <= now), None)
 
     fields = {
         # 0.0, not 0 -- these are float fields once a current/next point
@@ -319,8 +324,8 @@ def model(raw: dict, tz: str) -> dict:
         "forecast_w_next": nxt["w"] if nxt else 0.0,
         "gti": cur["gti"] if cur else 0.0,
         "ghi": cur["ghi"] if cur else 0.0,
-        "cloud_cover": cur["cloud"] if cur else None,
-        "t_air": cur["t_air"] if cur else None,
+        "cloud_cover": inst["cloud"] if inst else None,
+        "t_air": inst["t_air"] if inst else None,
         "t_cell": cur["t_cell"] if cur else None,
         "forecast_today_kwh": _r(days_kwh.get(today, 0.0), 3),
         "hours": len(series),

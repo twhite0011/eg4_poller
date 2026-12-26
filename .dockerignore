@@ -29,6 +29,10 @@ node_red_flow/
 # dashboard
 dashboard/
 
+# tests
+tests/
+requirements-dev.txt
+
 # tools
 tools/
 

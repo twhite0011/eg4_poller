@@ -263,10 +263,13 @@ eg4_poller/
 ├── mosquitto/                 # broker config + ACL (no secrets -- passwd is generated)
 ├── influx/                     # read-only-token provisioning script
 ├── nginx/                       # reverse proxy config
+├── tests/                        # pytest; pure functions only, no network or devices
 ├── docs/                         # jbd-registers.md -- Cubix register findings
 └── tools/                        # validate.py, check_secrets.py -- run by deploy.sh;
                                   # jbd_*.py -- one-off BMS tools, see docs/jbd-registers.md
 ```
+
+Run the tests with `pip install -r requirements-dev.txt && pytest tests`.
 
 Code and config are deliberately separate: `app/` changes mean a rebuild,
 device/site config changes happen through the web UI and mean a restart.
