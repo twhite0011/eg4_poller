@@ -572,9 +572,14 @@ function drawForecast(){
     g += `<polyline points="${pts}" fill="none" stroke="var(--cloud)" stroke-width="1.5" opacity=".75"/>`;
   }
 
-  // forecast — dashed
-  if (day.length){
-    const fp = day.map(p=>`${x(+p.t.slice(11,13))},${y(p.w)}`).join(" ");
+  // forecast — dashed. Each row's watts are the mean of the hour ENDING at
+  // its timestamp, while the actual curve is plotted at the START of its hour
+  // (timeSrc:"_start" in Q.pvHours), so shift back one hour to line them up.
+  // The 00:00 row is yesterday's last hour. Cloud cover is an instantaneous
+  // value and stays at its own timestamp.
+  const fw = day.filter(p => +p.t.slice(11,13) > 0);
+  if (fw.length){
+    const fp = fw.map(p=>`${x(+p.t.slice(11,13)-1)},${y(p.w)}`).join(" ");
     g += `<polyline points="${fp}" fill="none" stroke="var(--pv)" stroke-width="2"
             stroke-dasharray="5 4" opacity=".65"/>`;
   }

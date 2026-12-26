@@ -263,8 +263,11 @@ eg4_poller/
 ├── mosquitto/                 # broker config + ACL (no secrets -- passwd is generated)
 ├── influx/                     # read-only-token provisioning script
 ├── nginx/                       # reverse proxy config
+├── tests/                        # pytest; pure functions only, no network or devices
 └── tools/                        # validate.py, check_secrets.py -- run by deploy.sh
 ```
+
+Run the tests with `pip install -r requirements-dev.txt && pytest tests`.
 
 Code and config are deliberately separate: `app/` changes mean a rebuild,
 device/site config changes happen through the web UI and mean a restart.

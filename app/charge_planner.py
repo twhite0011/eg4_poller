@@ -45,7 +45,7 @@ import math
 from datetime import date, datetime, time as dtime, timedelta, tzinfo as tzinfo_t
 
 from automation import day_kind
-from forecast import kwh_between
+from forecast import hours_covered, kwh_between
 
 
 def parse_hhmm(s: str) -> dtime:
@@ -122,12 +122,13 @@ def solar_kwh_for_windows(series: list[dict], today: date, windows_today: list[t
 
 def solar_hours_for_windows(series: list[dict], today: date, windows_today: list[tuple[dtime, dtime]],
                              from_t: dtime, zone: tzinfo_t) -> float:
-    """Count of hours in `series` with nonzero forecast production (w > 0
+    """Hours in `series` with nonzero forecast production (w > 0
     -- forecast.py's own GTI_FLOOR already zeroes out negligible low-sun
     hours, so this is "hours the model considers daylight", not literally
     any nonzero float) that fall within today's charge windows, clipped to
     at/after from_t -- same window-clipping as solar_kwh_for_windows,
-    counting hours instead of summing kWh.
+    adding up hours instead of kWh, with partly covered hours counted pro
+    rata. Always a float.
 
     This is what baseline_load_w gets multiplied by in compute(), NOT
     hours_remaining -- a charge window commonly spans nighttime hours
@@ -139,14 +140,14 @@ def solar_hours_for_windows(series: list[dict], today: date, windows_today: list
     weekend window with ~7 daylight hours, that's 2x too much, wiping out
     most or all of the solar credit instead of just the amount solar
     actually would have covered for that draw."""
-    count = 0
+    total = 0.0
     for start, end in windows_today:
         s = max(start, from_t)
         if end <= s:
             continue
         s_dt, e_dt = datetime.combine(today, s, zone), datetime.combine(today, end, zone)
-        count += sum(1 for p in series if s_dt <= p["dt"] < e_dt and p["w"] > 0)
-    return count
+        total += sum(hours_covered(p, s_dt, e_dt) for p in series if p["w"] > 0)
+    return round(total, 4)
 
 
 def compute(remaining_ah: float, nominal_ah: float, usage_ah: float, solar_kwh: float,

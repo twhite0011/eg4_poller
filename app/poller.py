@@ -1435,9 +1435,15 @@ class Runner:
             # minute to minute, and the forecast it reuses hasn't changed
             # either). Only today's own kind is meaningful history; the
             # hypothetical other kind isn't what actually happened.
+            # solar_hours is stored as solar_hours_h: it used to be a whole
+            # count, so existing databases have "solar_hours" locked to
+            # integer, and a float there would get the entire point rejected.
+            influx_fields = {k: v for k, v in today_breakdown.items()
+                             if k not in ("usage_source_date", "solar_hours")}
+            influx_fields["solar_hours_h"] = float(today_breakdown["solar_hours"])
             await self._write_influx([{"measurement": "charge_plan",
                                         "tags": {"role": "charge_plan", "slot": slot, "kind": today_kind},
-                                        "fields": {k: v for k, v in today_breakdown.items() if k != "usage_source_date"},
+                                        "fields": influx_fields,
                                         "timestamp": payload["ts"]}])
         return True, (ok is True)
 

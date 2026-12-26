@@ -24,7 +24,7 @@ itself happens to be running in.
 
 import math
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import aiohttp
@@ -78,14 +78,30 @@ def _f(x):
     return None if x is None else float(x)
 
 
+def hours_covered(p: dict, start: datetime, end: datetime) -> float:
+    """How much of series entry `p`'s hour falls inside [start, end), 0.0-1.0.
+
+    Open-Meteo's radiation values are "preceding hour mean"
+    (https://open-meteo.com/en/docs), so the 14:00 row covers 13:00-14:00:
+    a row's timestamp is the END of its hour, not the start. Every
+    window calculation goes through here so that rule lives in one place.
+
+    Compared in UTC because subtracting two datetimes that share a zoneinfo
+    zone is wall-clock arithmetic, which is off by an hour across a DST
+    change."""
+    row_end = p["dt"].astimezone(timezone.utc)
+    row_start = row_end - timedelta(hours=1)
+    overlap = (min(row_end, end.astimezone(timezone.utc))
+               - max(row_start, start.astimezone(timezone.utc)))
+    return max(0.0, overlap.total_seconds() / 3600)
+
+
 def kwh_between(series: list[dict], start: datetime, end: datetime) -> float:
-    """Sum of forecast energy (kWh) for hours in `series` whose local
-    timestamp falls in [start, end). Each entry's "w" is a backward-hour
-    average (see model()'s docstring), so w * 1h = Wh directly, same as the
-    daily-total math above -- no separate integration needed. `start`/`end`
-    must be timezone-aware and in the same zone `series` was built with
-    (model()'s own `zone`), or the comparison silently means nothing."""
-    return round(sum(p["w"] / 1000 for p in series if start <= p["dt"] < end), 4)
+    """Forecast energy (kWh) produced in [start, end). Each entry's "w" is
+    the average over the hour ENDING at its timestamp (see hours_covered()),
+    so w * hours covered = Wh directly. An hour only partly inside the window
+    is credited pro rata. `start`/`end` must be timezone-aware."""
+    return round(sum(p["w"] / 1000 * hours_covered(p, start, end) for p in series), 4)
 
 
 async def fetch_raw(session: aiohttp.ClientSession, lat: float, lon: float, tz: str) -> dict:
@@ -179,13 +195,18 @@ def model(raw: dict, tz: str) -> dict:
 
     # Current and next-hour values for the live dashboard. Open-Meteo's
     # 14:00 row is the average over 13:00-14:00, so "now" falls in the row
-    # whose timestamp is the END of the current hour.
+    # whose timestamp is the END of the current hour: the first one after
+    # now. The next hour is the row after that.
     cur = nxt = None
     for i, p in enumerate(series):
-        if p["dt"] <= now and (i + 1 >= len(series) or series[i + 1]["dt"] > now):
-            cur = p
-            nxt = series[i + 1] if i + 1 < len(series) else None
+        if p["dt"] > now:
+            if p["dt"] - now <= timedelta(hours=1):
+                cur = p
+                nxt = series[i + 1] if i + 1 < len(series) else None
             break
+    # Cloud cover and air temperature are instantaneous AT their timestamp,
+    # not hourly means, so for those "now" is the latest row already reached.
+    inst = next((p for p in reversed(series) if p["dt"] <= now), None)
 
     fields = {
         # 0.0, not 0 -- these are float fields once a current/next point
@@ -197,8 +218,8 @@ def model(raw: dict, tz: str) -> dict:
         "forecast_w_next": nxt["w"] if nxt else 0.0,
         "gti": cur["gti"] if cur else 0.0,
         "ghi": cur["ghi"] if cur else 0.0,
-        "cloud_cover": cur["cloud"] if cur else None,
-        "t_air": cur["t_air"] if cur else None,
+        "cloud_cover": inst["cloud"] if inst else None,
+        "t_air": inst["t_air"] if inst else None,
         "t_cell": cur["t_cell"] if cur else None,
         "forecast_today_kwh": _r(days_kwh.get(today, 0.0), 3),
         "hours": len(series),
