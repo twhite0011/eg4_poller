@@ -58,6 +58,17 @@ MAX_DT_S = 60
 # stops a stalled device from quietly skewing the bank total.
 MAX_SKEW_S = 2.0
 
+# A pack silent for longer than this is OFFLINE, not merely out of sync, and
+# is dropped from the bank until it reports again. Without this, a pack that
+# lost its link stayed in _last with its final tick_ts forever, and the
+# every-pack-fresh check in bank_join never passed again -- the bank stopped
+# publishing for the whole outage, and the dashboard showed 0 W and no SOC.
+# Six missed 5 s ticks: well past any same-tick jitter, well short of a real
+# outage. Eviction is a read-time filter, not a delete: the stale entry stays
+# in _last, and the pack simply reappears the moment transform() stashes a
+# fresh reading for it on reconnect.
+OFFLINE_S = 30.0
+
 
 class DeriveState:
     """Per-device state carried between polls. Two independent stores:
@@ -310,14 +321,32 @@ def last_value(state: DeriveState, device: str, key: str) -> Any | None:
 
 def bank_join(state: DeriveState) -> dict | None:
     """Aggregate every battery pack whose tick_ts is within MAX_SKEW_S of
-    the newest. Called once per tick, after every device's transform()."""
-    packs = [p for p in state._last.values() if p["tags"].get("role") == "battery"]
+    the newest. Called once per tick, after every device's transform().
+
+    Requires EVERY pack this state has ever seen to be fresh -- not just
+    "at least 2" -- ported from the original Node-RED flow's 02_bank_join
+    (node_red_flow/flows.json), which used to accept any 2-of-N as good
+    enough and got bitten by it: the packs' state updates land a few
+    hundred ms apart even on a shared tick, so requiring only 2 let this
+    publish a PARTIAL sum the instant any two agreed, then republish the
+    correct full sum a moment later once the rest caught up -- a phantom
+    oscillation that was never a real change, just two different subsets
+    of the same tick. Requiring the full set closes that; the cost is an
+    honest "no update" during a brief startup window (before every pack's
+    first-ever reading) or while a pack is genuinely offline, rather than
+    a silently wrong sum missing a pack -- but only a BRIEF one: a pack
+    silent past OFFLINE_S is evicted and the rest carry on (pack_count
+    shows the shortfall), rather than freezing the bank for the outage."""
+    seen = [p for p in state._last.values() if p["tags"].get("role") == "battery"]
+    if not seen:
+        return None
+    newest = max(p["tick_ts"] for p in seen)
+    packs = [p for p in seen if newest - p["tick_ts"] <= OFFLINE_S]
     if len(packs) < 2:
         return None
 
-    newest = max(p["tick_ts"] for p in packs)
     fresh = [p for p in packs if newest - p["tick_ts"] <= MAX_SKEW_S]
-    if len(fresh) < 2:
+    if len(fresh) < len(packs):
         return None
 
     def total(f):

@@ -209,12 +209,20 @@ input::placeholder{color:var(--dim);font-style:italic}
     <div class="field"><label>Protected-usage window start</label><div id="cpUsageStart"></div></div>
     <div class="field"><label>Protected-usage window end</label><div id="cpUsageEnd"></div></div>
   </div>
-  <div class="sub" style="margin:2px 0 6px">Recompute times -- re-evaluates with actual data at each, in case an earlier one over/under-estimated. Leave blank to use fewer than 4.</div>
+  <div class="sub" style="margin:2px 0 6px">
+    Compute times -- the plan writes ONLY at these, and only when the clock
+    actually reaches one live (never as a catch-up for a time that already
+    passed before a restart, e.g. right after saving this page). Add
+    "00:00" here for a midnight run -- it is not automatic. Leave the rest
+    blank to use fewer than 5; the ones after "00:00" re-evaluate with
+    actual data, in case an earlier one over/under-estimated.
+  </div>
   <div class="grid" style="margin-bottom:10px">
-    <div class="field"><label>Recompute 1</label><div id="cpRecompute0"></div></div>
-    <div class="field"><label>Recompute 2</label><div id="cpRecompute1"></div></div>
-    <div class="field"><label>Recompute 3</label><div id="cpRecompute2"></div></div>
-    <div class="field"><label>Recompute 4</label><div id="cpRecompute3"></div></div>
+    <div class="field"><label>Compute 1</label><div id="cpRecompute0"></div></div>
+    <div class="field"><label>Compute 2</label><div id="cpRecompute1"></div></div>
+    <div class="field"><label>Compute 3</label><div id="cpRecompute2"></div></div>
+    <div class="field"><label>Compute 4</label><div id="cpRecompute3"></div></div>
+    <div class="field"><label>Compute 5</label><div id="cpRecompute4"></div></div>
   </div>
   <div class="daytype">
     <h3>Weekday</h3>
@@ -224,6 +232,29 @@ input::placeholder{color:var(--dim);font-style:italic}
       <div class="field"><label>Window 1 end</label><div id="cpWdEnd0"></div></div>
       <div class="field"><label>Window 2 start</label><div id="cpWdStart1"></div></div>
       <div class="field"><label>Window 2 end</label><div id="cpWdEnd1"></div></div>
+    </div>
+    <div class="grid" style="margin-bottom:6px">
+      <div class="field">
+        <label>Window 1 target % (optional)</label>
+        <input id="cpWdTargetPct" type="number" step="1" min="0" max="100" placeholder="e.g. 80">
+      </div>
+      <div class="field">
+        <label>Window 2 target % (optional)</label>
+        <input id="cpWdTarget2Pct" type="number" step="1" min="0" max="100" placeholder="e.g. 90">
+      </div>
+    </div>
+    <div class="sub" style="margin:0 0 10px">
+      Window 1 target: when set, the midnight write -- and any compute
+      time that still falls inside Window 1 -- charges at whatever rate
+      reaches this % of nominal by Window 1's end, instead of estimating
+      the protected-usage window's draw from the most recent comparable
+      day, which can be badly off if conditions changed (e.g. a mild day
+      underestimating a much hotter one's AC load). Leave blank to keep
+      using the estimate.
+      Window 2 target: the same for compute times that fall inside Window
+      2 -- each aims for this % by Window 2's end instead of 100%. Leave
+      blank to charge to full. A day-type with a single window uses its
+      Window 1 target for every compute time.
     </div>
     <div id="cpCalcWeekday"></div>
   </div>
@@ -236,6 +267,17 @@ input::placeholder{color:var(--dim);font-style:italic}
       <div class="field"><label>Window 2 start</label><div id="cpWeStart1"></div></div>
       <div class="field"><label>Window 2 end</label><div id="cpWeEnd1"></div></div>
     </div>
+    <div class="grid" style="margin-bottom:6px">
+      <div class="field">
+        <label>Window 1 target % (optional)</label>
+        <input id="cpWeTargetPct" type="number" step="1" min="0" max="100" placeholder="e.g. 80">
+      </div>
+      <div class="field">
+        <label>Window 2 target % (optional)</label>
+        <input id="cpWeTarget2Pct" type="number" step="1" min="0" max="100" placeholder="e.g. 90">
+      </div>
+    </div>
+    <div class="sub" style="margin:0 0 10px">Same as the weekday ones above, applied to this day-type's own windows.</div>
     <div id="cpCalcWeekend"></div>
   </div>
 </div>
@@ -356,11 +398,13 @@ const CP_DEFAULT = {
   enabled: false, device: "", key: "set_ac_charge_current",
   min_a: 0, max_a: 45, nominal_voltage_v: 51.2, baseline_load_w: 100,
   windows: {weekday: [], weekend_or_holiday: []},
+  window1_target_pct: {},
+  window2_target_pct: {},
   usage_window: ["06:00", "10:00"],
-  recompute_times: ["10:00", "11:00", "12:00", "13:00"],
+  recompute_times: ["00:00", "10:00", "11:00", "12:00", "13:00"],
 };
 const CP_WINDOW_SLOTS = 2;
-const CP_RECOMPUTE_SLOTS = 4;
+const CP_RECOMPUTE_SLOTS = 5;
 
 let config = {site:{lat:null,lon:null,tz:"UTC",holidays:[]}, devices:[], automations:[]};
 let discovered = [];
@@ -577,6 +621,13 @@ function renderChargePlan(){
   $("cpVolt").value = cp.nominal_voltage_v ?? "";
   $("cpBaseline").value = cp.baseline_load_w ?? "";
 
+  const wtp = cp.window1_target_pct || {};
+  $("cpWdTargetPct").value = wtp.weekday ?? "";
+  $("cpWeTargetPct").value = wtp.weekend_or_holiday ?? "";
+  const wtp2 = cp.window2_target_pct || {};
+  $("cpWdTarget2Pct").value = wtp2.weekday ?? "";
+  $("cpWeTarget2Pct").value = wtp2.weekend_or_holiday ?? "";
+
   const uw = cp.usage_window || ["", ""];
   $("cpUsageStart").innerHTML = timeBox("cpUsageStart", uw[0] || "");
   $("cpUsageEnd").innerHTML = timeBox("cpUsageEnd", uw[1] || "");
@@ -642,6 +693,21 @@ function wireChargePlanStatic(){
   $("cpMaxA").addEventListener("change", () => { config.charge_plan.max_a = parseFloat($("cpMaxA").value) || 0; });
   $("cpVolt").addEventListener("change", () => { config.charge_plan.nominal_voltage_v = parseFloat($("cpVolt").value) || null; });
   $("cpBaseline").addEventListener("change", () => { config.charge_plan.baseline_load_w = parseFloat($("cpBaseline").value) || 0; });
+  $("cpWdTargetPct").addEventListener("change", () => { setWindowTargetPct("window1_target_pct", "weekday", $("cpWdTargetPct").value); });
+  $("cpWeTargetPct").addEventListener("change", () => { setWindowTargetPct("window1_target_pct", "weekend_or_holiday", $("cpWeTargetPct").value); });
+  $("cpWdTarget2Pct").addEventListener("change", () => { setWindowTargetPct("window2_target_pct", "weekday", $("cpWdTarget2Pct").value); });
+  $("cpWeTarget2Pct").addEventListener("change", () => { setWindowTargetPct("window2_target_pct", "weekend_or_holiday", $("cpWeTarget2Pct").value); });
+}
+
+// Blank clears that day-type's entry entirely (rather than storing null/0)
+// so charge_plan.window{1,2}_target_pct only ever have keys for day-types
+// that actually opted in -- _run_charge_plan checks with a plain .get(kind).
+function setWindowTargetPct(field, kind, raw){
+  const cp = config.charge_plan;
+  cp[field] = cp[field] || {};
+  const v = parseFloat(raw);
+  if (raw === "" || isNaN(v)) delete cp[field][kind];
+  else cp[field][kind] = Math.max(0, Math.min(100, v));
 }
 
 // Time boxes, by contrast, DO need re-wiring every render() -- their
@@ -712,36 +778,102 @@ function renderChargePlanCurrent(){
 // solar_settings.html's chargePlanKindBlock -- every number that goes into
 // the result, not just the result, so editing min/max/voltage/windows
 // above shows its effect here without a trip to the Settings page.
-function chargePlanCalcHtml(b, isToday, cp){
-  if (!b) return `<div class="calc" style="color:var(--muted)">no data yet</div>`;
-  // Only the midnight slot ever estimates this term -- once we're at any
-  // recompute anchor, the usage window has already happened and its
-  // effect is already baked into remaining_ah above, so it's correctly
-  // zero here rather than being counted twice.
-  const usageNote = cp.slot === "recompute"
+// Write-status line, shared by the single-block view and each half of the
+// split view below -- `active` is whether THIS specific block is the one
+// the current tick's top-level cp.mode/write_ok/etc actually describe
+// (the single view is always active; a split Window 1/2 block only is
+// while cp.slot matches that window's own anchor).
+function chargePlanWriteStatus(isToday, active, cp){
+  if (!isToday) return `<span style="color:var(--muted)">hypothetical -- not today</span>`;
+  if (!active) return `<span style="color:var(--muted)">preview -- not this window's anchor right now</span>`;
+  return cp.mode !== "applied"
+    ? `<span style="color:var(--muted)">preview only -- not written</span>`
+    : cp.write_unchanged
+      ? `<span class="ok">already ${cp.applied_a} A -- no write needed</span>`
+      : cp.write_ok
+        ? `<span class="ok">wrote ${cp.applied_a} A</span>`
+        : `<span class="warn">write FAILED: ${cp.write_error || "unknown error"}</span>`;
+}
+
+// Only the midnight slot ever estimates the usage term -- once we're at
+// any recompute anchor, the usage window has already happened and its
+// effect is already baked into remaining_ah, so it's correctly zero
+// rather than being counted twice. In between, it scales down
+// continuously as the window itself plays out (usage_fraction < 1) --
+// the elapsed portion is real drain already showing up in remaining_ah,
+// same reasoning as the recompute cut, just gradual instead of a step.
+function chargePlanUsageNote(b, cp){
+  return cp.slot === "recompute"
     ? "(already reflected in current battery state -- not double-counted)"
-    : b.usage_source_date
-      ? `(estimate, from ${b.usage_source_date})`
-      : "(no history yet -- treated as 0)";
-  let write = `<span style="color:var(--muted)">hypothetical -- not today</span>`;
-  if (isToday){
-    write = cp.mode !== "applied"
-      ? `<span style="color:var(--muted)">preview only -- not written</span>`
-      : cp.write_unchanged
-        ? `<span class="ok">already ${cp.applied_a} A -- no write needed</span>`
-        : cp.write_ok
-          ? `<span class="ok">wrote ${cp.applied_a} A</span>`
-          : `<span class="warn">write FAILED: ${cp.write_error || "unknown error"}</span>`;
-  }
+    : !b.usage_source_date
+      ? "(no history yet -- treated as 0)"
+      : b.usage_fraction >= 1
+        ? `(estimate, from ${b.usage_source_date})`
+        : `(${Math.round(b.usage_fraction * 100)}% of ${b.usage_ah_full} Ah estimate from ${b.usage_source_date} -- window in progress)`;
+}
+
+// One window's calc lines -- shared shape for the single-block view (the
+// whole day, one rate) and each half of the split view (Window 1 /
+// Window 2, see chargePlanCalcHtml). `write` is the finished write-status
+// HTML from chargePlanWriteStatus above.
+function chargePlanCalcLines(b, bankLine, usageLine, write){
   return `
-    <div class="calc">
-      <div>Bank: ${b.remaining_ah} / ${b.nominal_ah} Ah &rarr; deficit ${b.deficit_ah} Ah</div>
-      <div>+ usage: ${b.usage_ah} Ah ${usageNote}</div>
-      <div>&minus; solar forecast: ${b.solar_ah_gross} Ah gross (${b.solar_kwh} kWh &divide; ${b.nominal_voltage_v} V) &minus; ${b.baseline_ah} Ah baseline load (${b.baseline_load_w} W &times; ${b.solar_hours} daylight h) = ${b.solar_ah} Ah net</div>
+      <div>${bankLine}</div>
+      ${usageLine}
+      <div>&minus; solar (net of baseline load): ${b.solar_ah} Ah</div>
+      <div style="padding-left:1em">gross ${b.solar_ah_gross} Ah (${b.solar_kwh} kWh &divide; ${b.nominal_voltage_v} V) &minus; baseline ${b.baseline_ah} Ah (${b.baseline_load_w} W &times; ${b.solar_hours} daylight h)</div>
       <div>= needed ${b.needed_ah} Ah &divide; ${b.hours_remaining} h remaining = ${b.raw_a} A</div>
       <div>clamped to [${b.min_a}, ${b.max_a}] A &rarr; <b>${b.applied_a} A</b></div>
-      <div style="margin-top:4px">${write}</div>
+      <div style="margin-top:4px">${write}</div>`;
+}
+
+function chargePlanCalcHtml(b, isToday, cp){
+  if (!b) return `<div class="calc" style="color:var(--muted)">no data yet</div>`;
+
+  // Bank line for one window's calc: a fixed target if that calc has one
+  // (compute_target sets target_ah), else the plain to-full deficit
+  // (compute()). Keyed on target_ah, not target_pct: the estimate path
+  // carries target_pct along with target_ah=null (see _run_charge_plan).
+  const bankLineFor = (w, byWhen) => w.target_ah != null
+    ? `Bank: ${w.remaining_ah} / ${w.target_ah} Ah target (${w.target_pct}% of ${w.nominal_ah} Ah nominal${byWhen}) &rarr; deficit ${w.deficit_ah} Ah`
+    : `Bank: ${w.remaining_ah} / ${w.nominal_ah} Ah &rarr; deficit ${w.deficit_ah} Ah`;
+
+  // Split view: this kind has a real second window AND a target on at
+  // least one of them, so Window 1 (the midnight write) and Window 2
+  // (the next recompute, previewed continuously rather than only after
+  // its anchor) are genuinely different calculations -- show both
+  // rather than only whichever one happens to govern right now.
+  // b.window2 is present whenever either target is set; b.window1 only
+  // with a Window 1 target (see _run_charge_plan). Without one, the
+  // midnight write is the blended whole-day estimate -- b itself at the
+  // midnight slot -- so that's what the first block shows.
+  if (b.window2){
+    const w1 = b.window1 || b;
+    const w1Title = b.window1 ? "Window 1 (target by its own end)"
+                              : "Window 1 (midnight write -- whole-day estimate, no target set)";
+    const w1Usage = b.window1 ? "" : `<div>+ usage: ${b.usage_ah} Ah ${chargePlanUsageNote(b, cp)}</div>`;
+    const w2Title = b.window2.target_ah != null
+      ? "Window 2 (each recompute -- target by its own end)"
+      : "Window 2 (each recompute -- to full; usage already reflected, never estimated)";
+    const w1Write = chargePlanWriteStatus(isToday, cp.slot === "midnight", cp);
+    const w2Write = chargePlanWriteStatus(isToday, cp.slot === "recompute", cp);
+    return `
+    <div class="calc">
+      <div style="font-weight:600;margin-bottom:2px">${w1Title}</div>
+      ${chargePlanCalcLines(w1, bankLineFor(w1, ""), w1Usage, w1Write)}
+      <div style="font-weight:600;margin:10px 0 2px">${w2Title}</div>
+      ${chargePlanCalcLines(b.window2, bankLineFor(b.window2, ""), "", w2Write)}
     </div>`;
+  }
+
+  // Single blended view -- no target configured for this kind, or it has
+  // only one window (nothing to split): the original one-rate-for-the-
+  // whole-day calculation.
+  const usageLine = b.target_pct != null ? ""
+    : `<div>+ usage: ${b.usage_ah} Ah ${chargePlanUsageNote(b, cp)}</div>`;
+  const bankLine = bankLineFor(b, b.calc_mode === "window1_target" ? ", by Window 1 end" : "");
+  const write = chargePlanWriteStatus(isToday, true, cp);
+  return `<div class="calc">${chargePlanCalcLines(b, bankLine, usageLine, write)}</div>`;
 }
 
 function renderChargePlanBreakdown(){

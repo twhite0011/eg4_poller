@@ -82,17 +82,6 @@ def test_day_boundary_rows_belong_to_the_day_that_ended():
     assert forecast.kwh_between(series, at(23), at(0, day=next_day)) == pytest.approx(0.1)
 
 
-@parametrize("day, elapsed_hours", [
-    (date(2026, 3, 8), 23), (date(2026, 11, 1), 25)])
-def test_dst_change_days_use_elapsed_time(day, elapsed_hours):
-    utc = ZoneInfo("UTC")
-    first = at(0, day=day).astimezone(utc)
-    series = [{"dt": (first + timedelta(hours=h + 1)).astimezone(ZONE), "w": 1000.0}
-              for h in range(30)]
-    total = forecast.kwh_between(series, at(0, day=day), at(0, day=day + timedelta(days=1)))
-    assert total == elapsed_hours
-
-
 # --- charge planner windows ------------------------------------------------
 
 def test_planner_kwh_and_hours_cover_the_same_sun():

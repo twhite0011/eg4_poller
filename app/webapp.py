@@ -136,6 +136,15 @@ def _validate(data: dict) -> str | None:
                         time(int(hh), int(mm))
                     except (TypeError, ValueError):
                         return f"charge_plan.windows.{kind}[{i+1}]: {t!r} must be HH:MM"
+        for field in ("window1_target_pct", "window2_target_pct"):
+            for kind, pct in (cp.get(field) or {}).items():
+                if kind not in ("weekday", "weekend_or_holiday"):
+                    return f"charge_plan.{field}: {kind!r} must be weekday or weekend_or_holiday"
+                try:
+                    if not (0 < float(pct) <= 100):
+                        return f"charge_plan.{field}: must be between 0 and 100"
+                except (TypeError, ValueError):
+                    return f"charge_plan.{field}: must be a number"
     return None
 
 

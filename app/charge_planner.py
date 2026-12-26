@@ -45,7 +45,7 @@ import math
 from datetime import date, datetime, time as dtime, timedelta, tzinfo as tzinfo_t
 
 from automation import day_kind
-from forecast import hours_covered, kwh_between
+from forecast import kwh_between
 
 
 def parse_hhmm(s: str) -> dtime:
@@ -66,6 +66,19 @@ def windows_for_day(windows_cfg: dict, today: date, holidays: set[date]) -> list
     return windows_for_kind(windows_cfg, day_kind(today, holidays))
 
 
+def active_window_index(windows_today: list[tuple[dtime, dtime]], from_t: dtime) -> int | None:
+    """Which window a recompute at `from_t` belongs to: the one containing
+    from_t, else the next one still ahead, else the last (from_t is past
+    them all). None only for an empty list. Windows are in config order,
+    which is chronological -- index 0 is "Window 1", 1 is "Window 2"."""
+    if not windows_today:
+        return None
+    for i, (start, end) in enumerate(windows_today):
+        if from_t < end:
+            return i
+    return len(windows_today) - 1
+
+
 def hours_remaining_from(windows_today: list[tuple[dtime, dtime]], from_t: dtime) -> float:
     """Total hours across `windows_today` that fall at/after `from_t`. A
     window entirely before from_t contributes 0; one straddling it
@@ -80,6 +93,32 @@ def hours_remaining_from(windows_today: list[tuple[dtime, dtime]], from_t: dtime
         if end > s:
             total += (datetime.combine(base, end) - datetime.combine(base, s)).total_seconds() / 3600
     return total
+
+
+def usage_fraction_remaining(from_t: dtime, u_start: dtime, u_end: dtime) -> float:
+    """How much of usage_window's ESTIMATED draw is still ahead of
+    `from_t`, as a fraction of the full estimate -- 1.0 before the window
+    starts (none of it has happened yet, so the whole estimate still
+    applies), 0.0 at/after it ends (all of it has, real drain already
+    showing up in remaining_ah -- see the recompute-slot 0 case this
+    replaces at the window's exact end), linear in between.
+
+    Without this, usage_ah stayed the FULL estimate for the entire window
+    (e.g. still 33.82 Ah at 06:30, thirty minutes into a 06:00-10:00
+    window), double-weighting the portion that has already drained --
+    that portion is simultaneously counted here AND already reflected in
+    the live remaining_ah the deficit is computed from. Scaling it down
+    continuously as the window plays out keeps only the NOT-YET-HAPPENED
+    portion in the forecast term, the same principle recompute's hard cut
+    to 0 uses, just gradual instead of a single step at the window's end."""
+    if u_end <= u_start or from_t <= u_start:
+        return 1.0
+    if from_t >= u_end:
+        return 0.0
+    base = date(2000, 1, 1)
+    total = (datetime.combine(base, u_end) - datetime.combine(base, u_start)).total_seconds()
+    remaining = (datetime.combine(base, u_end) - datetime.combine(base, from_t)).total_seconds()
+    return remaining / total
 
 
 def previous_day_of_kind(today: date, kind: str, holidays: set[date], max_lookback: int = 14) -> date | None:
@@ -122,13 +161,24 @@ def solar_kwh_for_windows(series: list[dict], today: date, windows_today: list[t
 
 def solar_hours_for_windows(series: list[dict], today: date, windows_today: list[tuple[dtime, dtime]],
                              from_t: dtime, zone: tzinfo_t) -> float:
-    """Hours in `series` with nonzero forecast production (w > 0
-    -- forecast.py's own GTI_FLOOR already zeroes out negligible low-sun
+    """Hours in `series` with nonzero forecast production (w > 0 --
+    forecast.py's own GTI_FLOOR already zeroes out negligible low-sun
     hours, so this is "hours the model considers daylight", not literally
     any nonzero float) that fall within today's charge windows, clipped to
-    at/after from_t -- same window-clipping as solar_kwh_for_windows,
-    adding up hours instead of kWh, with partly covered hours counted pro
-    rata. Always a float.
+    at/after from_t -- same window-clipping as solar_kwh_for_windows.
+
+    Pro-rated per hour, same overlap math as forecast.kwh_between, NOT a
+    plain count of matching hourly buckets -- from_t ticks forward
+    continuously between recompute anchors (see _charge_plan_loop), so it
+    routinely lands mid-hour; counting that hour as either a full 1.0 or a
+    flat 0 (depending on which side of the bucket's own timestamp from_t
+    happened to fall) is wrong either way and was the reason this used to
+    always read as a whole number even mid-hour, one bucket short or long
+    of the truth. A daylight hour split by from_t now contributes exactly
+    the fraction of it still ahead, matching what solar_kwh_for_windows
+    already counts as available production for that same fraction --
+    keeping the two figures (Ah gross and the baseline-load hours it's
+    divided against) consistent with each other.
 
     This is what baseline_load_w gets multiplied by in compute(), NOT
     hours_remaining -- a charge window commonly spans nighttime hours
@@ -146,8 +196,14 @@ def solar_hours_for_windows(series: list[dict], today: date, windows_today: list
         if end <= s:
             continue
         s_dt, e_dt = datetime.combine(today, s, zone), datetime.combine(today, end, zone)
-        total += sum(hours_covered(p, s_dt, e_dt) for p in series if p["w"] > 0)
-    return round(total, 4)
+        for p in series:
+            if p["w"] <= 0:
+                continue
+            p_start, p_end = p["dt"] - timedelta(hours=1), p["dt"]
+            overlap_s = (min(p_end, e_dt) - max(p_start, s_dt)).total_seconds()
+            if overlap_s > 0:
+                total += overlap_s / 3600
+    return round(total, 2)
 
 
 def compute(remaining_ah: float, nominal_ah: float, usage_ah: float, solar_kwh: float,
@@ -200,6 +256,72 @@ def compute(remaining_ah: float, nominal_ah: float, usage_ah: float, solar_kwh: 
         "nominal_ah": round(nominal_ah, 2),
         "deficit_ah": round(deficit_ah, 2),
         "usage_ah": round(usage_ah, 2),
+        "solar_kwh": round(solar_kwh, 3),
+        "nominal_voltage_v": nominal_voltage_v,
+        "baseline_load_w": baseline_load_w,
+        "solar_hours": solar_hours,
+        "solar_ah_gross": round(solar_ah_gross, 2),
+        "baseline_ah": round(baseline_ah, 2),
+        "solar_ah": round(solar_ah, 2),
+        "needed_ah": round(needed_ah, 2),
+        "hours_remaining": round(hours_remaining, 2),
+        "raw_a": round(raw_a, 2),
+        "min_a": min_a,
+        "max_a": max_a,
+        "applied_a": applied_a,
+    }
+
+
+def compute_target(remaining_ah: float, nominal_ah: float, target_pct: float,
+                   solar_kwh: float, nominal_voltage_v: float, hours_remaining: float,
+                   min_a: float, max_a: float, baseline_load_w: float = 0.0,
+                   solar_hours: float = 0.0) -> dict:
+    """Alternate to compute() for charge_plan.window1_target_pct and
+    window2_target_pct -- targets a FIXED battery level by the end of ONE
+    window, given that window's own hours/solar. Written for window 1
+    (the rest of this docstring is in those terms); window2_target_pct
+    reuses it unchanged for the recompute anchors, where the only
+    difference is which window's hours and solar are passed in and that
+    100% (compute()'s implicit target) is replaced by the configured %.
+    Targets a level by the end of window 1 (the off-peak window
+    ending right before usage_window starts) directly, instead of
+    compute()'s deficit + an ESTIMATED usage_window draw blended across
+    the whole day. The estimate (the same protected-window gap measured
+    on the most recent comparable day) can be badly wrong when conditions
+    actually change day to day -- e.g. a mild Friday underestimating a
+    much hotter Monday's AC load -- and since window 1's own rate is the
+    only thing the midnight write actually controls in practice (window 2
+    always gets its own fresh rate at the first recompute anchor, before
+    window 2 even starts, overriding whatever midnight set), blending in
+    a shaky guess about window 2 never bought window 1 anything but risk.
+    A fixed target sidesteps the guess entirely: charge at whatever rate
+    gets the bank to target_pct% of nominal by window 1's end, full stop.
+
+    deficit_ah = max(0, target_ah - remaining_ah)     (how far below target)
+    solar_ah   = max(0, gross_solar_ah - baseline_load_ah)   (same as compute(),
+                 restricted to window 1 -- usually ~0, since window 1 is
+                 typically overnight, but not assumed to be)
+    needed_ah  = deficit_ah - solar_ah
+    amps       = needed_ah / hours_remaining           (window 1's own
+                 hours only, not the whole day -- see hours_remaining_from
+                 called with just [window 1] at the call site)
+
+    No usage_ah term at all -- window 1 ends exactly where usage_window
+    begins, so there is nothing of it to estimate or subtract here."""
+    target_ah = nominal_ah * (target_pct / 100)
+    deficit_ah = max(0.0, target_ah - remaining_ah)
+    solar_ah_gross = (solar_kwh * 1000 / nominal_voltage_v) if nominal_voltage_v else 0.0
+    baseline_ah = ((baseline_load_w * solar_hours) / nominal_voltage_v) if nominal_voltage_v else 0.0
+    solar_ah = max(0.0, solar_ah_gross - baseline_ah)
+    needed_ah = deficit_ah - solar_ah
+    raw_a = needed_ah / hours_remaining if hours_remaining > 0 else 0.0
+    applied_a = min(max_a, max(min_a, math.ceil(raw_a)))
+    return {
+        "remaining_ah": round(remaining_ah, 2),
+        "nominal_ah": round(nominal_ah, 2),
+        "target_pct": target_pct,
+        "target_ah": round(target_ah, 2),
+        "deficit_ah": round(deficit_ah, 2),
         "solar_kwh": round(solar_kwh, 3),
         "nominal_voltage_v": nominal_voltage_v,
         "baseline_load_w": baseline_load_w,

@@ -3,12 +3,32 @@ JBD / Jiabaida BMS driver (Eco-Worthy Cubix, RS485-1 set to HNJD).
 
 Protocol notes -- verified against a real frame from the pack:
 
-  Request:  DD A5 <cmd> 00 <chk_hi> <chk_lo> 77
+  Request:  DD A5 <cmd> 00 <chk_hi> <chk_lo> 77   (read)
+            DD 5A <reg> <len> <data...> <chk_hi> <chk_lo> 77   (write)
   Response: DD <cmd> <status> <len> <data...> <chk_hi> <chk_lo> 77
 
   status 0x00 = OK, 0x80 = error
-  checksum = (0x10000 - (len + sum(data))) & 0xFFFF, big-endian
   All multi-byte values are BIG-endian.
+
+  Checksum is NOT symmetric between request and response -- verified two
+  different ways (the response formula against the official protocol
+  doc's own worked example; the request formula against
+  gitlab.com/bms-tools/bms-tools, an actively-used open-source JBD write
+  implementation) after the request-side bug below cost real time
+  chasing a phantom "BMS silently refuses all EEPROM writes" mystery:
+    response: (0x10000 - (len + sum(data))) & 0xFFFF          -- see checksum()
+    request:  (0x10000 - (reg + len + sum(data))) & 0xFFFF    -- see request_checksum()
+  The request side needs the register/cmd byte in the sum; the response
+  side does not. build_request (reads) got this right for years by pure
+  accident: passing `cmd` into a `length`-shaped formula happens to give
+  the same number as the correct formula specifically because a read's
+  data is always empty (reg + 0 + 0 == reg either way). build_write_request
+  had no such accident -- every write's checksum was silently wrong,
+  which is indistinguishable from the BMS ignoring the command outright:
+  it just never responds to a malformed frame. Register 0x00 (factory
+  mode enter/exit, see FACTORY_MODE_REG below) happened to keep working
+  even with the bug, since reg=0x00 contributes nothing to the sum
+  either way -- which is exactly why this went unnoticed for so long.
 
   cmd 0x03 = basic info  (voltage, current, capacity, SOC, temps, flags)
   cmd 0x04 = cell voltages (2 bytes per cell, mV)
@@ -49,12 +69,107 @@ PROTECTION_BITS = [
 
 
 def checksum(length: int, data: bytes) -> int:
+    """RESPONSE-side checksum -- length byte + data, NOT the echoed cmd/reg
+    byte. Used by parse_response(). See the module docstring for why this
+    is deliberately a different formula than request_checksum() below,
+    not a bug -- verified against the official protocol doc's own worked
+    example (payload checksum FBFF, cmd 0x03 excluded from the sum)."""
     return (0x10000 - (length + sum(data))) & 0xFFFF
 
 
+def request_checksum(reg: int, data: bytes) -> int:
+    """REQUEST-side checksum -- reg/cmd byte + length byte + data, unlike
+    the response-side checksum() above. See the module docstring."""
+    return (0x10000 - (reg + len(data) + sum(data))) & 0xFFFF
+
+
 def build_request(cmd: int) -> bytes:
-    chk = checksum(cmd, b"")  # for a zero-length read, chk covers the cmd byte
+    chk = request_checksum(cmd, b"")
     return bytes([0xDD, 0xA5, cmd, 0x00, (chk >> 8) & 0xFF, chk & 0xFF, 0x77])
+
+
+# ---------------------------------------------------------------------------
+# Writes -- EEPROM parameters (protection thresholds, the capacity-voltage
+# table, etc.), NOT used by the normal poll cycle. Same frame shape as a
+# read, just 0x5A instead of 0xA5 and a real payload:
+#
+#   DD 5A <reg> <len> <data...> <chk_hi> <chk_lo> 77
+#
+# Cross-checked against gitlab.com/bms-tools/bms-tools (an actively-used
+# open-source JBD write implementation) after this project's own first
+# attempt -- built from documentation and protocol-doc inference alone --
+# silently failed on every single EEPROM write (see request_checksum's
+# docstring for the actual bug that turned out to be: this project's
+# checksum, not the BMS refusing anything).
+#
+# Full sequence for one parameter write:
+#   1. Send the password (USE_PASSWORD_REG) -- required before factory
+#      mode will do anything on password-protected firmware (this
+#      pack's is; JBD/Jiabaida added password protection around
+#      firmware 0x17, and this pack reports 0x32). If the password is
+#      unknown, RESET_PASSWORD_REG clears it back to the 6-zero-byte
+#      default first (see below) -- the vendor's own PC tool has the
+#      exact same reset capability, so this isn't a project-specific
+#      backdoor, just the documented recovery path.
+#   2. Enter factory mode: write FACTORY_MODE_REG with FACTORY_MODE_ENTER.
+#   3. Write the actual parameter register(s).
+#   4. Exit factory mode: write EXIT_FACTORY_MODE_REG (0x01, NOT the same
+#      register factory mode was entered on) with EXIT_FACTORY_MODE_SAVE
+#      to commit to EEPROM, or EXIT_FACTORY_MODE_DISCARD to back out
+#      without saving. This project's first attempt wrote FACTORY_MODE_REG
+#      (0x00) again here instead of register 0x01 -- a second bug, moot
+#      until the checksum one is fixed, but real: even a successful write
+#      would never have been committed to EEPROM.
+FACTORY_MODE_REG = 0x00
+FACTORY_MODE_ENTER = bytes([0x56, 0x78])
+EXIT_FACTORY_MODE_REG = 0x01
+EXIT_FACTORY_MODE_SAVE = bytes([0x28, 0x28])      # commit changes to EEPROM
+EXIT_FACTORY_MODE_DISCARD = bytes([0x00, 0x00])   # exit without saving
+
+# Password registers. A password-protected write with no password sent
+# first is exactly what this project's checksum bug LOOKED like from the
+# outside (silent non-response) -- so even with request_checksum fixed,
+# a write can still silently fail this same way on a pack whose password
+# isn't the 6-zero-byte default. Payload for all three is length-prefixed:
+# bytes([len(password)]) + password, password always exactly 6 bytes.
+USE_PASSWORD_REG = 0x06     # authenticate with the CURRENT password
+SET_PASSWORD_REG = 0x07     # payload is old password + new password, 12 bytes
+RESET_PASSWORD_REG = 0x09   # payload is the fixed magic value below, not a real password
+RESET_PASSWORD_MAGIC = b"J1B2D4"    # hardcoded in bms-tools; resets to 6 zero bytes
+DEFAULT_PASSWORD = bytes(6)         # six 0x00 bytes -- the factory default
+
+
+def password_payload(password: bytes) -> bytes:
+    """Length-prefixed password payload for USE/SET/RESET_PASSWORD_REG --
+    NOT just the raw password bytes. Wrong payload shape here looks
+    identical to a wrong password: silence, same as everything else
+    password-gated on this protocol."""
+    return bytes([len(password)]) + password
+
+# The capacity(SOC)-to-voltage calibration curve -- what the BMS uses to
+# turn a rest voltage into a % figure between coulomb-counter
+# recalibrations. An inverted pair (a LOWER tier reading a HIGHER
+# voltage than the tier above it) makes that lookup ambiguous right at
+# the inversion -- the Eco-Worthy Cubix packs this project talks to
+# shipped with exactly that at their 10%/20% tiers.
+#
+# NOT one contiguous block. The commonly-documented JBD register 0x2F
+# turned out to be something else entirely on this firmware (a 2-byte
+# value, not a 20-byte table) -- tools/jbd_scan_registers.py's read-only
+# probe found each tier living at its own separate register instead,
+# split across two ranges (likely an original 4-tier table at
+# 0x32-0x35 with a later 6-tier extension at 0x42-0x47, given the
+# grouping): confirmed by reading all ten and matching every single
+# value against the pack's own app, not assumed from documentation.
+CAPACITY_TIER_REGS: dict[int, int] = {
+    100: 0x47, 90: 0x42, 80: 0x32, 70: 0x43, 60: 0x33,
+    50: 0x44, 40: 0x34, 30: 0x45, 20: 0x35, 10: 0x46,
+}
+
+
+def build_write_request(reg: int, data: bytes) -> bytes:
+    chk = request_checksum(reg, data)
+    return bytes([0xDD, 0x5A, reg, len(data)]) + data + bytes([(chk >> 8) & 0xFF, chk & 0xFF, 0x77])
 
 
 def parse_response(buf: bytes, expect_cmd: int) -> bytes:
@@ -197,6 +312,13 @@ class JbdDevice:
 
     async def _transact(self, cmd: int) -> bytes:
         """Send a read request and return the validated payload."""
+        return await self._transact_raw(build_request(cmd), cmd)
+
+    async def _transact_raw(self, request: bytes, expect_cmd: int) -> bytes:
+        """Send a pre-built frame (read OR write -- see build_write_request)
+        and return the validated payload. A write's own response echoes the
+        register it targeted in the same header position a read's response
+        echoes its cmd, so both share this same send/parse shape."""
         # Drain anything stale before writing -- a partial previous response
         # would otherwise be parsed as the head of this one.
         try:
@@ -207,7 +329,7 @@ class JbdDevice:
         except asyncio.TimeoutError:
             pass
 
-        self._writer.write(build_request(cmd))
+        self._writer.write(request)
         await self._writer.drain()
 
         # Read the 4-byte header first so we know the payload length,
@@ -215,7 +337,22 @@ class JbdDevice:
         head = await asyncio.wait_for(self._reader.readexactly(4), timeout=self.timeout)
         ln = head[3]
         rest = await asyncio.wait_for(self._reader.readexactly(ln + 3), timeout=self.timeout)
-        return parse_response(head + rest, cmd)
+        return parse_response(head + rest, expect_cmd)
+
+    async def write_register(self, reg: int, data: bytes) -> bytes:
+        """Raw EEPROM-parameter write -- NOT used by the normal poll cycle,
+        and not safe to call while that cycle is also running against the
+        same port (see build_write_request's docstring on factory mode,
+        and tools/jbd_capacity_table.py for actual usage). Holds the same
+        lock poll() does, so at least this project's own two call sites
+        can't collide with each other -- a second process (or the phone
+        app) on the same wire is a different, real hazard this can't
+        protect against."""
+        async with self._lock:
+            if self._writer is None:
+                if not await self.connect():
+                    raise ConnectionError(f"{self.name}: not connected")
+            return await self._transact_raw(build_write_request(reg, data), reg)
 
     async def poll(self, tick_ts: float) -> dict:
         values: dict[str, Any] = {k: None for k in self.KEYS}

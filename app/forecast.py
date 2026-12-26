@@ -24,7 +24,7 @@ itself happens to be running in.
 
 import math
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import aiohttp
@@ -78,30 +78,23 @@ def _f(x):
     return None if x is None else float(x)
 
 
-def hours_covered(p: dict, start: datetime, end: datetime) -> float:
-    """How much of series entry `p`'s hour falls inside [start, end), 0.0-1.0.
-
-    Open-Meteo's radiation values are "preceding hour mean"
-    (https://open-meteo.com/en/docs), so the 14:00 row covers 13:00-14:00:
-    a row's timestamp is the END of its hour, not the start. Every
-    window calculation goes through here so that rule lives in one place.
-
-    Compared in UTC because subtracting two datetimes that share a zoneinfo
-    zone is wall-clock arithmetic, which is off by an hour across a DST
-    change."""
-    row_end = p["dt"].astimezone(timezone.utc)
-    row_start = row_end - timedelta(hours=1)
-    overlap = (min(row_end, end.astimezone(timezone.utc))
-               - max(row_start, start.astimezone(timezone.utc)))
-    return max(0.0, overlap.total_seconds() / 3600)
-
-
 def kwh_between(series: list[dict], start: datetime, end: datetime) -> float:
-    """Forecast energy (kWh) produced in [start, end). Each entry's "w" is
-    the average over the hour ENDING at its timestamp (see hours_covered()),
-    so w * hours covered = Wh directly. An hour only partly inside the window
-    is credited pro rata. `start`/`end` must be timezone-aware."""
-    return round(sum(p["w"] / 1000 * hours_covered(p, start, end) for p in series), 4)
+    """Sum of forecast energy (kWh) for `series` within [start, end), pro-
+    rated for an entry whose backward-hour span (p["dt"] - 1h, p["dt"]] --
+    see model()'s docstring) only partly overlaps the range -- a window
+    boundary falling mid-hour (e.g. `from_t` ticking forward continuously
+    between recompute anchors, see _charge_plan_loop) counts only the
+    fraction of that hour actually still ahead of it, not the whole hour
+    or none of it. `start`/`end` must be timezone-aware and in the same
+    zone `series` was built with (model()'s own `zone`), or the overlap
+    math silently means nothing."""
+    total = 0.0
+    for p in series:
+        p_start, p_end = p["dt"] - timedelta(hours=1), p["dt"]
+        overlap_s = (min(p_end, end) - max(p_start, start)).total_seconds()
+        if overlap_s > 0:
+            total += p["w"] / 1000 * (overlap_s / 3600)
+    return round(total, 4)
 
 
 async def fetch_raw(session: aiohttp.ClientSession, lat: float, lon: float, tz: str) -> dict:
