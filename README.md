@@ -373,7 +373,11 @@ the discovered list, Save.
 
 Most of the stack auto-detects. Verified with three packs and no code
 change: `derive.bank_join` finds batteries by `role`, weights bank SOC by
-capacity, and generates a `share_<device>_pct` field per pack. The dashboard
+capacity, and generates a `share_<device>_pct` field per pack. Bank figures
+always cover every enabled battery: while one is not answering, nothing is
+published for the bank and the charge planner skips its run, rather than
+treating the rest as the whole bank. If a pack is out for a while, disable it
+on the Config page to run on the others. The dashboard
 renders a card for any `energy/derived/<name>` that is not `inverter_1`,
 `bank`, or `forecast`.
 

@@ -681,7 +681,6 @@ class Runner:
         # a device on its own interval just gets its own tick loop.
         self.intervals: dict[str, float] = {}
         self._stop = asyncio.Event()
-        self.derive_state = derive.DeriveState()
         self._http: aiohttp.ClientSession | None = None  # set in run()
         # Last successful forecast.model() result, set at the end of each
         # _forecast_loop iteration -- _charge_plan_loop's continuous preview
@@ -736,6 +735,13 @@ class Runner:
 
         if not self.devices:
             raise SystemExit("no enabled devices in config")
+
+        packs = [n for n, t in self.tags.items() if t.get("role") == "battery"]
+        self.derive_state = derive.DeriveState(packs)
+        # Two polls of the slowest pack, so a long poll_interval does not make
+        # every reading look stale.
+        self.bank_ah_max_age_s = max(
+            [derive.MAX_BANK_AH_AGE_S, *(2 * self.intervals[n] for n in packs)])
 
         for n, t in self.tags.items():
             LOG.info("device %-12s tags=%s poll=%ss", n, t, self.intervals[n])
@@ -945,8 +951,8 @@ class Runner:
         """PV correction, energy integration, cell math, bank aggregation --
         everything poller.py deliberately does not compute at the point of
         reading a register. See derive.py. Publishes energy/derived/<device>
-        (and energy/derived/bank, if this poll completed a fresh pair of
-        packs) and writes the same points to InfluxDB."""
+        (and energy/derived/bank, if every pack has now answered this
+        tick) and writes the same points to InfluxDB."""
         try:
             out = derive.transform(self.derive_state, envelope)
         except Exception as e:
@@ -1339,15 +1345,17 @@ class Runner:
             LOG.warning("charge_plan: device %r not found or not writable", cfg.get("device"))
             return False, False
 
-        bank = derive.bank_join(self.derive_state)
-        if not bank or "remaining_ah" not in bank["fields"] or "nominal_ah" not in bank["fields"]:
-            packs = [(name, p["tick_ts"], sorted(p["fields"].keys()))
-                     for name, p in self.derive_state._last.items() if p["tags"].get("role") == "battery"]
-            LOG.warning("charge_plan: bank Ah not available yet -- skipping this run, will retry (bank=%r packs=%r)",
-                        bank, packs)
+        # Not bank_join: this runs on its own timer, so packs are often part
+        # way through a tick.
+        now_ts = time.time()
+        bank = derive.bank_ah(self.derive_state, now_ts, self.bank_ah_max_age_s)
+        if bank is None:
+            LOG.warning("charge_plan: bank Ah not available -- skipping this run, will retry "
+                        "(no complete reading of every pack in the last %.0fs: %s)",
+                        self.bank_ah_max_age_s, derive.describe_packs(self.derive_state, now_ts))
             return False, False
-        remaining_ah = bank["fields"]["remaining_ah"]
-        nominal_ah = bank["fields"]["nominal_ah"]
+        remaining_ah = bank["remaining_ah"]
+        nominal_ah = bank["nominal_ah"]
 
         fresult = None
         try:
