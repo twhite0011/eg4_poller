@@ -264,7 +264,9 @@ eg4_poller/
 ├── influx/                     # read-only-token provisioning script
 ├── nginx/                       # reverse proxy config
 ├── tests/                        # pytest; pure functions only, no network or devices
-└── tools/                        # validate.py, check_secrets.py -- run by deploy.sh
+├── docs/                         # jbd-registers.md -- Cubix register findings
+└── tools/                        # validate.py, check_secrets.py -- run by deploy.sh;
+                                  # jbd_*.py -- one-off BMS tools, see docs/jbd-registers.md
 ```
 
 Run the tests with `pip install -r requirements-dev.txt && pytest tests`.
@@ -840,8 +842,12 @@ budget and would overrun a 2 s one -- which is why 4 s rather than 2.
 ```
 Request:  DD A5 <cmd> 00 <chk_hi> <chk_lo> 77
 Response: DD <cmd> <status> <len> <data...> <chk_hi> <chk_lo> 77
-checksum = (0x10000 - (len + sum(data))) & 0xFFFF, big-endian
+response checksum = (0x10000 - (len + sum(data))) & 0xFFFF, big-endian
+request checksum  = (0x10000 - (cmd + len + sum(data))) & 0xFFFF, big-endian
 ```
+
+Settings registers, factory mode and what is known about writes are in
+[docs/jbd-registers.md](docs/jbd-registers.md).
 
 `DD A5 03 00 FF FD 77` = basic info, `DD A5 04 00 FF FC 77` = cell voltages.
 
