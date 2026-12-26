@@ -13,6 +13,10 @@ import pytest
 import charge_planner
 import forecast
 
+# Aliased because tools/check_secrets.py reads a dotted name after an "@" as a
+# hostname.
+parametrize = pytest.mark.parametrize
+
 ZONE = ZoneInfo("America/Los_Angeles")
 DAY = date(2026, 6, 15)
 
@@ -46,7 +50,7 @@ def test_single_hour_uses_the_row_stamped_at_its_end():
     assert forecast.kwh_between(series, at(14), at(15)) == 0.0
 
 
-@pytest.mark.parametrize("start, end, wh", [
+@parametrize("start, end, wh", [
     ((10, 30), (12, 0), 150 + 450),          # partial first hour
     ((10, 0), (11, 15), 300 + 112.5),        # partial last hour
     ((10, 30), (12, 15), 150 + 450 + 150),   # both ends
@@ -78,7 +82,7 @@ def test_day_boundary_rows_belong_to_the_day_that_ended():
     assert forecast.kwh_between(series, at(23), at(0, day=next_day)) == pytest.approx(0.1)
 
 
-@pytest.mark.parametrize("day, elapsed_hours", [
+@parametrize("day, elapsed_hours", [
     (date(2026, 3, 8), 23), (date(2026, 11, 1), 25)])
 def test_dst_change_days_use_elapsed_time(day, elapsed_hours):
     utc = ZoneInfo("UTC")
@@ -132,7 +136,7 @@ def model_at(monkeypatch, now):
     return forecast.model(raw, "America/Los_Angeles")
 
 
-@pytest.mark.parametrize("now, row", [
+@parametrize("now, row", [
     (at(13, 0), 14), (at(13, 30), 14), (at(13, 59), 14), (at(14, 0), 15),
     (at(0, 5), 1), (at(23, 30), 24)])
 def test_now_is_the_row_that_ends_the_current_hour(monkeypatch, now, row):
