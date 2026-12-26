@@ -1,11 +1,17 @@
 # JBD (Eco-Worthy Cubix) register findings
 
 What was learned by probing two Eco-Worthy Cubix 100 packs (JBD BMS) over
-RS485 between 2026-09-11 and 2026-09-15. The board reports itself as
+RS485 between 2026-09-11 and 2026-10-04. The board reports itself as
 `JBD48200000`.
 
-**Reads work. Writes to the capacity-tier registers are acknowledged but do
-not change anything.** No BMS setting was changed by any of this work.
+The BMS speaks two protocols on the same port. The poller uses the `DD`
+protocol, which most of this page covers. The vendor's PC tool uses a
+[Modbus-style one](#second-protocol-modbus-0x78--0x79).
+
+**Reads work on both. `DD` writes to the capacity tiers are acknowledged but
+do not change anything.** Modbus-style writes do take effect, but nobody has
+found the tiers' address there. The project's own scripts have not changed
+any BMS setting.
 
 Three confidence levels are used below:
 
@@ -86,13 +92,49 @@ writes, and it means the read-priming idea never got a fair test.
 
 With the checksum fixed, the BMS acknowledges a tier write without applying
 it. The reason is not known. The password registers do not answer on this
-firmware. A capture of the vendor's PC tool making this change, or an answer
-from Eco-Worthy or Jiabaida, is the next useful step.
+firmware.
 
 An ack is therefore not proof of a write. Always read the value back.
 
 Some comments in `app/jbd.py` and `tools/jbd_capacity_table.py` still say a
 password is needed. They predate the 09-15 tests.
+
+## Second protocol: Modbus `0x78` / `0x79`
+
+`tools/jbd_modbus.py` reads this protocol. It can only read, on purpose.
+
+```
+Read request:    01 78 <start:2> <end:2> 00 00 <crc:2>
+Read response:   01 78 <start:2> <end:2> <len:2> <data...> <crc:2>
+Write request:   01 79 <start:2> <end:2> <len:2> <payload...> <crc:2>
+Write response:  01 79 <start:2> <end:2> 00 00 <crc:2>
+```
+
+The CRC is CRC16-Modbus, low byte first. Addresses are byte offsets, and `end`
+is exclusive. Every captured write payload starts with `11 4A 42 44`.
+
+The frames come from a capture of the vendor's PC tool changing the balance
+delta from 10 to 15 mV and back. The value moved both times, so these writes
+take effect. Reads were then checked on one pack.
+
+| Address | Contents | Basis |
+|---|---|---|
+| `0x1C04` | Balance start voltage | Capture, and read from a pack |
+| `0x1C06` | Balance delta (mV) | Capture, and read from a pack |
+| `0x3000` | Live cell voltages (mV) | Read from a pack |
+| `0x3800` | Cell capacity calibration, a 4-point percent/mV curve at +104, protection thresholds | Read from a pack; exact fields unconfirmed |
+| `0x4000` | All zeros | Read from a pack |
+
+Cell undervoltage protect read 2700 mV here, with release at 2900 mV. Those
+do not match the `0x1A` / `0x1B` values below, one more reason to treat those
+guesses as unconfirmed.
+
+About 40 block addresses were swept and none held the ten capacity tiers. The
+next useful step is a capture of the vendor's tool changing one tier, or an
+answer from Eco-Worthy or Jiabaida. Do not guess an address on a live BMS.
+
+Until the tiers can be fixed, the poller works around them by counting
+amp-hours itself, starting from each full charge (`app/derive.py`).
 
 ## Other registers
 
@@ -146,8 +188,8 @@ exactly the register number. `0x52`-`0x9F` did not answer.
 
 - Stop the poller first (`docker compose stop eg4poll`). Two programs on one
   RS485 port corrupt each other's frames.
-- `tools/jbd_scan_registers.py` and `tools/jbd_capacity_table.py read` only
-  send reads.
+- `tools/jbd_scan_registers.py`, `tools/jbd_modbus.py` and
+  `tools/jbd_capacity_table.py read` only send reads.
 - `tools/jbd_capacity_table.py write --confirm`, `tools/jbd_debug_persist.py`
   and `tools/jbd_debug_auth.py` send writes to a live BMS. The two debug
   scripts start writing as soon as they run, with no confirmation.
