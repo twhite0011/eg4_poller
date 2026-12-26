@@ -13,7 +13,7 @@ services:
     # non-root uid that can't safely be handed the file-creation step) and
     # for why the poller account's password is generated here rather than
     # read from .env.
-    image: eclipse-mosquitto:2
+    image: eclipse-mosquitto:2.1.2-alpine
     container_name: eg4-mosquitto-init
     restart: "no"
     env_file:
@@ -25,7 +25,7 @@ services:
       - ./mosquitto/init-passwd.sh:/init-passwd.sh:ro
 
   mosquitto:
-    image: eclipse-mosquitto:2
+    image: eclipse-mosquitto:2.1.2-alpine
     container_name: eg4-mosquitto
     restart: unless-stopped
     depends_on:
@@ -68,7 +68,7 @@ services:
     # dashboard queries. See influx/init-read-token.sh for why this can't
     # just be another .env value -- InfluxDB generates the token string
     # itself, it can't be assigned one.
-    image: influxdb:2
+    image: influxdb:2.9.1
     container_name: eg4-influx-init
     restart: "no"
     depends_on:
@@ -107,6 +107,17 @@ services:
       GF_SERVER_SERVE_FROM_SUB_PATH: "true"
       GF_ANALYTICS_REPORTING_ENABLED: "false"
       GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      # Grafana's default dataproxy timeout is 30s, and it fails a panel
+      # SILENTLY when a query exceeds it -- no error banner, just an empty
+      # or stale panel, which reads exactly like "the dashboard is slow and
+      # not updating". The battery-balance panels read raw 5-second
+      # per-cell data, so their cost scales with the time range: measured
+      # 9.6s at 14d, 20.7s at 30d, 32.5s at 90d for the heaviest one. The
+      # queries and the default range were fixed to land well under this
+      # (see grafana/provisioning/dashboards/json/battery_balance.json);
+      # this is headroom so that widening the time picker degrades into
+      # "slow" rather than back into "blank".
+      GF_DATAPROXY_TIMEOUT: "120"
     volumes:
       - grafana_data:/var/lib/grafana
       # Read-only: this is where influx-init wrote Grafana's own
@@ -120,7 +131,7 @@ services:
   # browser only ever has to know this one host.
   # --------------------------------------------------------------------
   nginx:
-    image: nginx:alpine
+    image: nginx:1.31.3-alpine
     container_name: eg4-nginx
     restart: unless-stopped
     depends_on:

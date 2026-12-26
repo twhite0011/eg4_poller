@@ -647,6 +647,39 @@ class InverterDevice:
 
 
 # ----------------------------------------------------------------------------
+# charge_plan anchor persistence
+# ----------------------------------------------------------------------------
+
+# Which of today's charge_plan anchors (00:00, each recompute_times entry)
+# have already produced a confirmed write -- survives a process restart, so
+# saving an unrelated change on the Config page (which restarts the whole
+# process to apply it) does not re-fire an anchor that already ran earlier
+# today. Without this, _charge_plan_loop's in-memory ran_anchors reset to
+# empty on every restart, and the anchor <= now.time() the moment bank data
+# came back would look un-run and get written all over again -- a spurious
+# 1 A nudge on every unrelated save, not because the plan changed but purely
+# because the process happened to restart.
+CHARGE_PLAN_STATE_PATH = os.environ.get("CHARGE_PLAN_STATE", "/data/charge_plan_state.json")
+
+
+def _load_charge_plan_anchors() -> tuple[date | None, set[str]]:
+    try:
+        with open(CHARGE_PLAN_STATE_PATH) as f:
+            d = json.load(f)
+        return date.fromisoformat(d["date"]), set(d.get("ran_anchors") or [])
+    except Exception:
+        return None, set()   # missing/corrupt/first-ever-boot -- start clean
+
+
+def _save_charge_plan_anchors(today: date, ran_anchors: set[str]) -> None:
+    try:
+        with open(CHARGE_PLAN_STATE_PATH, "w") as f:
+            json.dump({"date": today.isoformat(), "ran_anchors": sorted(ran_anchors)}, f)
+    except Exception as e:
+        LOG.warning("charge_plan: failed to persist anchor state: %s", e)
+
+
+# ----------------------------------------------------------------------------
 # Runner
 # ----------------------------------------------------------------------------
 
@@ -683,12 +716,33 @@ class Runner:
         self._stop = asyncio.Event()
         self.derive_state = derive.DeriveState()
         self._http: aiohttp.ClientSession | None = None  # set in run()
+        # Background retries of the amp-hour rebuild; see _restore_coulomb.
+        self._coulomb_retry_task: asyncio.Future | None = None
         # Last successful forecast.model() result, set at the end of each
         # _forecast_loop iteration -- _charge_plan_loop's continuous preview
         # reads this instead of hitting Open-Meteo itself every tick, since
         # a forecast is only ever refetched every FORECAST_INTERVAL_S (15
         # min) anyway. None until the first fetch completes after startup.
         self._last_forecast: dict | None = None
+        # Last derive.bank_join() result, set at the end of each _loop
+        # iteration by _publish_bank -- see _run_charge_plan's comment on
+        # why it reads this instead of calling bank_join() itself.
+        self._last_bank: dict | None = None
+        # _charge_plan_loop's "never write for whatever anchor was already
+        # current at startup" guard -- lives here, on the Runner, NOT as a
+        # local in that function, because run()'s outer loop hands
+        # _charge_plan_loop a brand new coroutine (fresh local scope) on
+        # EVERY MQTT reconnect, not only an actual container restart. A
+        # local would have re-armed on each reconnect too -- and this
+        # project has an as-yet-unfixed aiomqtt reconnect issue (see the
+        # "Unexpected message ID" warnings) that can fire every 10-20s --
+        # so a local guard could pin an anchor as "already current" forever
+        # and never once see it as a live transition, even hours later.
+        # Sitting on self instead, it's captured once per real process
+        # lifetime and survives reconnects, same as _last_forecast/
+        # _last_bank above.
+        self._charge_plan_startup_baseline: str | None = "__uncaptured__"
+        self._charge_plan_startup_baseline_date: date | None = None
 
         seen_ports: dict[str, str] = {}
         for dev_cfg in devices_cfg:
@@ -743,10 +797,169 @@ class Runner:
     def stop(self):
         self._stop.set()
 
+    # Total un-sampled time a rebuilt count may contain and still be
+    # trusted. A deploy restart costs ~20-30 s of samples, which at even a
+    # 30 A bank current is under 0.3 Ah -- irrelevant. Four hours of a pack
+    # being unplugged for BMS work is not, and must not be papered over.
+    COULOMB_RESTORE_MAX_GAP_S = 300.0
+    # Attempts and spacing for the rebuild above. Covers InfluxDB taking its
+    # time to accept queries when the whole stack restarts together, without
+    # retrying so long that a genuinely absent anchor keeps the task alive.
+    COULOMB_RESTORE_ATTEMPTS = 6
+    COULOMB_RESTORE_RETRY_S = 10
+
+    async def _restore_coulomb(self):
+        """Rebuild each pack's amp-hour count from InfluxDB at startup.
+
+        The counter lives in memory, so without this every restart dropped
+        it and the pack stayed unusable until its next full charge. On a
+        system deployed to several times a day that made it almost never
+        usable -- which is a poor reason to lose a number whose inputs were
+        all written to InfluxDB as they happened. Rebuilt here instead:
+        find the last full charge, integrate current forward from it.
+
+        Best-effort by design, but not one-shot. A pack with no recent
+        full charge is simply left unanchored as before -- the live counter
+        anchors it at its next one -- while a pack whose rebuild could not
+        be *reached* is retried in the background. A failure here must
+        never stop the poller starting, and must never delay it either,
+        which is why only the first attempt is awaited.
+        """
+        ic = self.influx_cfg
+        if not ic.get("token"):
+            LOG.warning("coulomb restore: no InfluxDB token, counters start "
+                        "from zero and anchor at their next full charge")
+            return
+        packs = [d for d in self.devices
+                 if (self.tags.get(d.name) or {}).get("role") == "battery"]
+        if not packs:
+            LOG.warning("coulomb restore: no battery devices configured")
+            return
+
+        # Retried, because the common restart is the whole compose stack
+        # coming up at once and InfluxDB is not accepting queries for the
+        # first few seconds of that. On 2026-10-11 every container started
+        # within 93 ms of the others, the restore ran ~2.5 s later against
+        # an Influx that was still booting, every query failed, and all
+        # three packs spent the day counting up from zero -- reading 6 Ah
+        # at 82% SOC -- because this only ever got one attempt.
+        # Concurrently: each rebuild is a couple of Influx queries over a
+        # day or so of one pack's history, and doing them in series would
+        # add their latencies to every startup for no reason.
+        pending = await self._try_restore(ic, packs)
+        if pending:
+            # Retried, because the usual restart is the whole compose stack
+            # coming up at once, and InfluxDB is not accepting queries for
+            # the first seconds of that. On 2026-10-11 every container
+            # started within 93 ms of the others, this ran ~2.5 s later
+            # against an Influx still booting, every query failed, and all
+            # three packs spent the day counting up from zero -- reading
+            # 6 Ah at 82% SOC -- because it only ever got one attempt.
+            # Backgrounded so a slow or absent Influx delays nothing.
+            self._coulomb_retry_task = asyncio.ensure_future(
+                self._retry_restore(ic, pending))
+
+    async def _try_restore(self, ic: dict, packs: list) -> list:
+        """One pass over `packs`. Returns those worth another attempt."""
+        results = await asyncio.gather(
+            *(self._restore_one_coulomb(ic, d) for d in packs),
+            return_exceptions=True)
+        pending = []
+        for dev, r in zip(packs, results):
+            if isinstance(r, BaseException):
+                LOG.warning("coulomb restore: %s raised %s: %s",
+                            dev.name, type(r).__name__, r)
+                pending.append(dev)
+            elif r is False:
+                pending.append(dev)
+        return pending
+
+    async def _retry_restore(self, ic: dict, pending: list):
+        """Keep retrying the packs that could not be reached, then stop.
+
+        Bounded: a handful of attempts covers a stack restart, and past
+        that the live counter's own anchoring is the right answer anyway.
+        """
+        for attempt in range(2, self.COULOMB_RESTORE_ATTEMPTS + 1):
+            LOG.warning("coulomb restore: %s unresolved, retrying in %ds "
+                        "(attempt %d/%d)",
+                        ", ".join(d.name for d in pending),
+                        self.COULOMB_RESTORE_RETRY_S, attempt,
+                        self.COULOMB_RESTORE_ATTEMPTS)
+            try:
+                await asyncio.sleep(self.COULOMB_RESTORE_RETRY_S)
+            except asyncio.CancelledError:
+                return
+            pending = await self._try_restore(ic, pending)
+            if not pending:
+                return
+        LOG.warning("coulomb restore: giving up on %s -- they will anchor at "
+                    "their next full charge",
+                    ", ".join(d.name for d in pending))
+
+    async def _restore_one_coulomb(self, ic: dict, dev) -> bool:
+        """One pack's rebuild. Never raises on a failed rebuild -- a pack
+        left unanchored is the pre-existing behaviour, and no failure to
+        reconstruct history is worth refusing to start the poller over.
+
+        Returns True once this pack is settled (seeded, or known to have no
+        anchor to seed from) and False if the attempt failed in a way a
+        retry could fix, which is what drives the retry loop above. Every
+        path says why in the log: this returning in silence is exactly
+        what made the 2026-10-11 startup race take a morning to find."""
+        # A live full charge beats anything reconstructed from history, so
+        # don't let a late retry overwrite one. seed_coulomb() leaves
+        # was_full False, so it being set means a real poll anchored it.
+        st = (self.derive_state._coulomb or {}).get(dev.name) or {}
+        if st.get("was_full"):
+            LOG.warning("coulomb restore: %s anchored itself at a full charge "
+                        "while this was retrying -- keeping the live count", dev.name)
+            return True
+
+        nominal = derive.last_value(self.derive_state, dev.name, "nominal_ah")
+        if not nominal:
+            # Nothing polled yet this process, so fall back to the last
+            # nominal_ah this pack reported to InfluxDB.
+            try:
+                nominal = await influx_query.last_value(
+                    self._http, ic["url"], ic["token"], ic["org"], ic["bucket"],
+                    "battery", {"device": dev.name}, "nominal_ah")
+            except Exception as e:
+                LOG.warning("coulomb restore: %s nominal_ah lookup failed "
+                            "(%s: %s)", dev.name, type(e).__name__, e)
+                return False
+        if not nominal:
+            LOG.warning("coulomb restore: %s has no nominal_ah on record yet "
+                        "-- nothing to size a count against", dev.name)
+            return False
+        try:
+            r = await influx_query.coulomb_since_anchor(
+                self._http, ic["url"], ic["token"], ic["org"], ic["bucket"],
+                dev.name, float(nominal),
+                derive.COULOMB_ANCHOR_SOC, derive.COULOMB_ANCHOR_CELL_MV,
+                derive.COULOMB_ANCHOR_NOMINAL_FRAC, derive.MAX_DT_S)
+        except Exception as e:
+            LOG.warning("coulomb restore: %s rebuild query failed (%s: %s)",
+                        dev.name, type(e).__name__, e)
+            return False
+        if r is None:
+            LOG.warning("coulomb restore: %s has no full charge in history "
+                        "-- will anchor at its next one", dev.name)
+            return True      # settled: retrying cannot conjure an anchor
+        trusted = r["gap_s"] <= self.COULOMB_RESTORE_MAX_GAP_S
+        self.derive_state.seed_coulomb(dev.name, r["ah"], r["anchor_ts"], trusted)
+        LOG.warning("coulomb restore: %s = %.2f Ah from anchor %.1fh ago "
+                    "(%d samples, %.0fs unsampled)%s",
+                    dev.name, r["ah"], (time.time() - r["anchor_ts"]) / 3600,
+                    r["samples"], r["gap_s"],
+                    "" if trusted else " -- too much missing, left unanchored")
+        return True
+
     async def run(self):
         m = self.mqtt_cfg
         async with aiohttp.ClientSession() as http:
             self._http = http
+            await self._restore_coulomb()
             while not self._stop.is_set():
                 try:
                     async with aiomqtt.Client(
@@ -765,6 +978,8 @@ class Runner:
                         groups: dict[float, list[InverterDevice]] = {}
                         for dev in self.devices:
                             groups.setdefault(self.intervals[dev.name], []).append(dev)
+                        LOG.warning("poll groups: %r",
+                                    {k: [d.name for d in v] for k, v in groups.items()})
                         coros = [self._loop(mqtt, interval, devs) for interval, devs in groups.items()]
                         coros.append(self._commands(mqtt))
                         coros.append(self._forecast_loop(mqtt))
@@ -802,6 +1017,11 @@ class Runner:
                         await asyncio.wait_for(self._stop.wait(), timeout=5)
                     except asyncio.TimeoutError:
                         pass
+            # Before the HTTP session this borrows closes under it.
+            t = self._coulomb_retry_task
+            if t is not None and not t.done():
+                t.cancel()
+                await asyncio.gather(t, return_exceptions=True)
 
     async def _commands(self, mqtt):
         """Listen on <base>/<device>/set and apply validated writes.
@@ -941,12 +1161,27 @@ class Runner:
                 if isinstance(r, Exception):
                     raise r
 
+            # Bank aggregation AFTER the whole group has landed, not from
+            # inside each device's own poll_and_publish -- calling it there
+            # meant whichever pack finished first (usually lls_1, the
+            # fastest read) joined against the OTHER packs' state from the
+            # tick before, since they hadn't updated yet. That 5s-stale
+            # partial join (2 of 3 packs, wrong Ah total) got published just
+            # as validly as the correct one moments later, and since
+            # _run_charge_plan's own bank_join() call could land on either,
+            # the charge plan's "Bank: X / Y Ah" occasionally showed only
+            # two packs' worth. Every device in this tick has now committed
+            # to derive_state, so this is the first point where a join is
+            # guaranteed to see the full group, not a partial one.
+            await self._publish_bank(mqtt)
+
     async def _derive_and_publish(self, mqtt, envelope: dict):
-        """PV correction, energy integration, cell math, bank aggregation --
-        everything poller.py deliberately does not compute at the point of
-        reading a register. See derive.py. Publishes energy/derived/<device>
-        (and energy/derived/bank, if this poll completed a fresh pair of
-        packs) and writes the same points to InfluxDB."""
+        """PV correction, energy integration, cell math -- everything
+        poller.py deliberately does not compute at the point of reading a
+        register. See derive.py. Publishes energy/derived/<device> and
+        writes the same points to InfluxDB. Bank aggregation is NOT done
+        here -- see _loop's call to _publish_bank, once per tick after
+        every device in the group has landed, not per-device from here."""
         try:
             out = derive.transform(self.derive_state, envelope)
         except Exception as e:
@@ -956,7 +1191,10 @@ class Runner:
             return
 
         derived_topic = f"{self.base_topic}/derived/{envelope['device']}"
-        payload = dict(out["fields"], tick_ts=out["tick_ts"])
+        # tags ride along so an external consumer (the Node-RED relay in
+        # node_red_flow/) can write the same Influx points this poller does
+        # without re-deriving role/device from the topic name.
+        payload = dict(out["fields"], tick_ts=out["tick_ts"], tags=out["tags"])
         payload.update(out["cell_fields"])
         try:
             await mqtt.publish(derived_topic, json.dumps(payload, separators=(",", ":")), qos=0, retain=False)
@@ -973,16 +1211,45 @@ class Runner:
                             "fields": out["cell_fields"], "timestamp": out["tick_ts"]})
         await self._write_influx(points)
 
+    async def _publish_bank(self, mqtt):
+        """derive.bank_join(), computed and published once per poll tick --
+        see _loop's call site for why this can't live inside
+        _derive_and_publish (called once per DEVICE, mid-tick) without
+        racing its own inputs.
+
+        Also caches the result to self._last_bank regardless of outcome
+        (including None) -- _run_charge_plan reads THAT instead of calling
+        bank_join() itself, for the same reason charge_plan_loop reads
+        self._last_forecast instead of re-fetching: this is the only call
+        site guaranteed to run after every device in the tick has actually
+        landed in derive_state, so it's the only bank_join() call that
+        can't catch a straddled, still-mid-update snapshot. A DIRECT call
+        from _run_charge_plan looked harmless (bank_join() is a plain
+        synchronous read) but wasn't -- charge_plan_loop's own timer runs
+        completely unsynchronized from the poll loop's, so occasionally it
+        would land in the ~100-200ms window where the fastest pack
+        (usually lls_1) had already updated for this cycle but the others
+        hadn't yet, seeing them still at the PREVIOUS cycle's tick_ts --
+        a full poll interval stale, past MAX_SKEW_S, so bank_join()
+        returned None even though nothing was actually wrong. Worse, once
+        that happened, the loop's post-restart FAST_RETRY_S (5s) cadence
+        matches this setup's own 5s poll interval closely enough that the
+        two timers could stay phase-locked for a long time -- the same bad
+        relative timing recurring tick after tick, not a one-off blip --
+        which is how an anchor could go unwritten for 90+ minutes straight
+        rather than just an occasional missed tick."""
         bank = derive.bank_join(self.derive_state)
-        if bank is not None:
-            bank_topic = f"{self.base_topic}/derived/bank"
-            bank_payload = dict(bank["fields"], tick_ts=bank["tick_ts"])
-            try:
-                await mqtt.publish(bank_topic, json.dumps(bank_payload, separators=(",", ":")), qos=0, retain=False)
-            except Exception as e:
-                LOG.warning("bank publish failed: %s", e)
-            await self._write_influx([{"measurement": "bank", "tags": bank["tags"],
-                                        "fields": bank["fields"], "timestamp": bank["tick_ts"]}])
+        self._last_bank = bank
+        if bank is None:
+            return
+        bank_topic = f"{self.base_topic}/derived/bank"
+        bank_payload = dict(bank["fields"], tick_ts=bank["tick_ts"], tags=bank["tags"])
+        try:
+            await mqtt.publish(bank_topic, json.dumps(bank_payload, separators=(",", ":")), qos=0, retain=False)
+        except Exception as e:
+            LOG.warning("bank publish failed: %s", e)
+        await self._write_influx([{"measurement": "bank", "tags": bank["tags"],
+                                    "fields": bank["fields"], "timestamp": bank["tick_ts"]}])
 
     async def _write_influx(self, points: list[dict]):
         if not self.influx_cfg.get("token"):
@@ -1022,16 +1289,28 @@ class Runner:
         # anywhere near as often as the battery side updates -- the
         # forecast itself doesn't move much faster than that anyway.
         FORECAST_INTERVAL_S = 900
-        try:
-            await asyncio.wait_for(self._stop.wait(), timeout=20)
-        except asyncio.TimeoutError:
-            pass
+        # Right after a restart (e.g. the one a Config-page save triggers),
+        # self._last_forecast is None until the first fetch below actually
+        # lands -- every solar figure charge_plan shows (solar_kwh,
+        # solar_hours, and everything derived from them) reads as 0 until
+        # then. There used to be a flat 20s wait before even trying, and if
+        # that one attempt failed for any reason (DNS not up yet this soon
+        # after container start, a transient Open-Meteo hiccup -- see the
+        # 503 in this project's own history), nothing retried for a full
+        # FORECAST_INTERVAL_S (15 minutes), which is what "solar estimate
+        # took a long time to load after a save and restart" was. Same
+        # fix as _charge_plan_loop's FAST_RETRY_S: try immediately, and on
+        # failure keep retrying every FAST_RETRY_S instead of waiting out
+        # the normal cadence, until the first fetch actually succeeds.
+        FAST_RETRY_S = 5
+        fetched_since_start = False
 
         while not self._stop.is_set():
             try:
                 raw = await forecast.fetch_raw(self._http, lat, lon, tz)
                 result = forecast.model(raw, tz)
                 self._last_forecast = result
+                fetched_since_start = True
                 f = result["fields"]
 
                 topic = f"{self.base_topic}/derived/forecast"
@@ -1053,8 +1332,9 @@ class Runner:
             except Exception as e:
                 LOG.warning("forecast fetch failed: %s", e)
 
+            interval = FORECAST_INTERVAL_S if fetched_since_start else FAST_RETRY_S
             try:
-                await asyncio.wait_for(self._stop.wait(), timeout=FORECAST_INTERVAL_S)
+                await asyncio.wait_for(self._stop.wait(), timeout=interval)
                 break
             except asyncio.TimeoutError:
                 pass
@@ -1120,7 +1400,13 @@ class Runner:
         right now, not just after it has actually run once. The ACTUAL
         write only happens once per ANCHOR per day (see below) and only
         when enabled -- poll-based like _automation_loop above, so a
-        restart near any anchor doesn't miss that write.
+        restart near any anchor doesn't miss that write. Which anchors
+        have already run today is persisted to disk (see
+        _load_charge_plan_anchors), not just held in memory -- otherwise
+        every restart (including the one an unrelated Config-page save
+        triggers) would forget it already ran and immediately redo
+        whichever anchor is current, nudging the register for no reason
+        related to the plan itself.
 
         An "anchor" is a clock time the plan re-evaluates at: always 00:00
         (the estimate), plus every time in charge_plan.recompute_times
@@ -1152,6 +1438,33 @@ class Runner:
         in the same fetch (Open-Meteo's response covers ~3 days ahead,
         see forecast.py's HOURS/forecast_days) -- no separate lookahead
         fetch or same-day-as-fallback needed.
+
+        A write fires ONLY on a live-observed anchor transition -- the
+        current anchor actually changing while this loop keeps running --
+        never as a startup catch-up. 00:00 is no longer implicitly
+        included either: charge_plan.recompute_times is now the complete,
+        user-controlled list of compute times (add "00:00" to it for a
+        midnight run). Before any of today's configured times has passed,
+        `current` is None and nothing writes -- see the None handling
+        below. self._charge_plan_startup_baseline (captured once per real
+        process lifetime -- on self, not a loop-local, since this whole
+        coroutine is recreated on every MQTT reconnect too, see
+        Runner.__init__) records whatever anchor was ALREADY current at
+        that first capture, so that anchor is never retroactively written
+        just because the process (or an internal MQTT reconnect) happened
+        to start observing after it had already passed (e.g. the restart
+        a config save triggers landing a few minutes after an anchor the
+        new config just added, which was never really "hit" live) -- the
+        loop simply arms itself with that as a baseline and waits for the
+        NEXT genuine transition. ran_anchors (persisted across restarts,
+        see _load_charge_plan_anchors) is still what
+        allows retrying a transition that WAS live-observed but failed to
+        actually write (bank data not ready, register write rejected,
+        etc.) until it succeeds, without re-consuming it once it does --
+        the two mechanisms are complementary, not redundant: the baseline
+        guard is about never starting a write that was never triggered
+        live in the first place; ran_anchors is about finishing one that
+        was.
         """
         CHECK_S = 60
         # Right after a restart (e.g. the config-save restart triggered by
@@ -1166,8 +1479,9 @@ class Runner:
         # normal 60s cadence -- this is purely about the first-published-
         # value latency after a (re)start, not about polling faster forever.
         FAST_RETRY_S = 5
-        ran_today_date: date | None = None
-        ran_anchors: set[str] = set()
+        # Restored from disk, not reset to empty -- see
+        # _load_charge_plan_anchors's comment above for why.
+        ran_today_date, ran_anchors = _load_charge_plan_anchors()
         published_since_start = False
 
         while not self._stop.is_set():
@@ -1182,6 +1496,7 @@ class Runner:
 
                     if ran_today_date != today:
                         ran_today_date, ran_anchors = today, set()
+                        _save_charge_plan_anchors(ran_today_date, ran_anchors)
 
                     today_kind = automation.day_kind(today, holidays)
                     todays_windows = charge_planner.windows_for_kind(cfg.get("windows") or {}, today_kind)
@@ -1199,14 +1514,67 @@ class Runner:
                         plan_date = today
                         recompute_times = cfg.get("recompute_times") or (
                             [cfg["recompute_at"]] if cfg.get("recompute_at") else ["10:00"])
-                        anchors = sorted({"00:00", *recompute_times}, key=charge_planner.parse_hhmm)
-                        # Current anchor = the latest one at/before now --
-                        # 00:00 always qualifies, so this is never None.
-                        current = max((a for a in anchors if charge_planner.parse_hhmm(a) <= now.time()),
-                                      key=charge_planner.parse_hhmm)
-                        slot = "midnight" if current == "00:00" else "recompute"
-                        from_t = charge_planner.parse_hhmm(current)
-                        write = bool(cfg.get("enabled")) and current not in ran_anchors
+                        # 00:00 is NOT implicitly added -- recompute_times is
+                        # now the complete, user-controlled list of compute
+                        # times (add "00:00" to it explicitly for a midnight
+                        # run). Current anchor = the latest one at/before now,
+                        # or None if today's first one hasn't arrived yet.
+                        anchors = sorted(set(recompute_times), key=charge_planner.parse_hhmm)
+                        past = [a for a in anchors if charge_planner.parse_hhmm(a) <= now.time()]
+                        current = max(past, key=charge_planner.parse_hhmm) if past else None
+                        # "midnight" slot = today's FIRST configured anchor,
+                        # whatever clock time that actually is -- NOT a
+                        # literal "00:00" string match. A config with
+                        # "00:27" (or any other) as its earliest entry, not
+                        # exactly "00:00", used to silently fall through to
+                        # "recompute" for its first-of-the-day run: usage_ah
+                        # forced to 0 instead of estimated, and
+                        # window1_target_pct never applying at all --
+                        # producing a blended whole-day rate at a time meant
+                        # to be Window 1's own, with no error or warning.
+                        slot = "midnight" if current == anchors[0] else "recompute"
+
+                        # Hours/solar remaining count down continuously from
+                        # the ACTUAL clock, not from whichever anchor is
+                        # "current" -- the anchor only gates usage_ah (via
+                        # slot, above) and how often a write is allowed
+                        # (below); freezing from_t at the anchor made the
+                        # preview's "hours remaining" (and the solar window
+                        # it clips to) sit fixed at the full window duration
+                        # for however long until the NEXT anchor, instead of
+                        # reflecting how much of today's window has already
+                        # gone by.
+                        from_t = now.time()
+
+                    # Arm the startup guard on this process's FIRST tick,
+                    # whichever branch above it took -- whatever anchor is
+                    # already current right now must never be treated as a
+                    # live transition. Lives on self, not a local -- see
+                    # Runner.__init__'s comment on why (this coroutine is
+                    # recreated on every MQTT reconnect, not only a real
+                    # restart). This used to sit inside the else-branch
+                    # only, so a process that started AFTER today's last
+                    # window had ended spent the whole evening in the
+                    # preview-tomorrow branch without ever arming, then
+                    # armed on its first post-midnight tick -- pinning
+                    # "00:00" itself as "already current at boot" and never
+                    # writing it. The config-save restart that a Config-page
+                    # edit in the evening triggers made that the common
+                    # case, not a corner. Capturing None here in the evening
+                    # branch is the correct baseline: no anchor was in
+                    # progress at boot, so midnight IS a live transition.
+                    if self._charge_plan_startup_baseline == "__uncaptured__":
+                        self._charge_plan_startup_baseline = current
+                        self._charge_plan_startup_baseline_date = today
+                    # None (no anchor reached yet today, or the preview-
+                    # tomorrow branch) never writes. Nor does whatever
+                    # anchor this process's startup baseline pinned as
+                    # "already current at boot, not a live transition".
+                    is_startup_baseline = (current is not None
+                                            and today == self._charge_plan_startup_baseline_date
+                                            and current == self._charge_plan_startup_baseline)
+                    write = (current is not None and bool(cfg.get("enabled"))
+                             and current not in ran_anchors and not is_startup_baseline)
 
                     published, applied = await self._run_charge_plan(
                         mqtt, cfg, slot, plan_date, zone, holidays, from_t, write)
@@ -1222,6 +1590,7 @@ class Runner:
                     # silently skipping it for the rest of the day.
                     if applied and current is not None:
                         ran_anchors.add(current)
+                        _save_charge_plan_anchors(today, ran_anchors)
                 except Exception as e:
                     LOG.warning("charge_plan: %s", e)
             else:
@@ -1241,10 +1610,13 @@ class Runner:
                 pass
 
     async def _charge_plan_usage_ah(self, cfg: dict, kind: str, slot: str, today: date,
-                                     zone: ZoneInfo, holidays: set[date]) -> tuple[float, str | None]:
-        """usage_ah (the protected usage_window's Ah draw) + which day the
-        estimate came from, for ONE day-kind -- only ever an ESTIMATE from
-        the most recent comparable day, and only for the midnight slot.
+                                     zone: ZoneInfo, holidays: set[date],
+                                     from_t) -> tuple[float, str | None, float, float]:
+        """Returns (usage_ah, usage_source_date, usage_ah_full, usage_fraction)
+        -- usage_ah is always usage_ah_full * usage_fraction; the other two
+        are kept in the breakdown too so the UI can show the scaling, not
+        just the already-scaled result. Only ever an ESTIMATE from the most
+        recent comparable day, and only for the midnight slot.
 
         Once we're at any recompute anchor, usage_window has already
         happened -- its effect is already baked into the live remaining_ah
@@ -1256,18 +1628,27 @@ class Runner:
         which silently double-counted it every time (deficit_ah, computed
         from the post-drain remaining_ah, already accounts for the exact
         same Ah). The fix is simply not adding this term back in once
-        we're past the window, for either day-kind."""
+        we're past the window, for either day-kind.
+
+        Before the recompute cut fully zeroes it out, usage_ah is scaled
+        DOWN continuously as `from_t` moves through the window itself
+        (see charge_planner.usage_fraction_remaining) -- the portion of the
+        window already elapsed is real drain already showing up in
+        remaining_ah, same reasoning as the recompute cut, just gradual:
+        30 minutes into a 06:00-10:00 window, only 3.5 of the 4 hours'
+        worth of the estimate is still ahead of us, so only 87.5% of it
+        should still be added on top of the deficit."""
         if slot == "recompute":
-            return 0.0, None
+            return 0.0, None, 0.0, 0.0
         uw = cfg.get("usage_window") or ["06:00", "10:00"]
         u_start, u_end = charge_planner.parse_hhmm(uw[0]), charge_planner.parse_hhmm(uw[1])
         ic = self.influx_cfg
         if not ic.get("token"):
-            return 0.0, None
+            return 0.0, None, 0.0, 0.0
         try:
             src_day = charge_planner.previous_day_of_kind(today, kind, holidays)
             if src_day is None:
-                return 0.0, None
+                return 0.0, None, 0.0, 0.0
             ah_start = await influx_query.value_near(
                 self._http, ic["url"], ic["token"], ic["org"], ic["bucket"],
                 "bank", {"role": "bank"}, "remaining_ah", datetime.combine(src_day, u_start, zone))
@@ -1275,10 +1656,13 @@ class Runner:
                 self._http, ic["url"], ic["token"], ic["org"], ic["bucket"],
                 "bank", {"role": "bank"}, "remaining_ah", datetime.combine(src_day, u_end, zone))
             if ah_start is not None and ah_end is not None:
-                return max(0.0, ah_start - ah_end), str(src_day)
+                usage_ah_full = max(0.0, ah_start - ah_end)
+                fraction = charge_planner.usage_fraction_remaining(from_t, u_start, u_end)
+                return (round(usage_ah_full * fraction, 2), str(src_day),
+                        round(usage_ah_full, 2), round(fraction, 4))
         except Exception as e:
             LOG.warning("charge_plan: usage lookup failed for %s, treating as 0: %s", kind, e)
-        return 0.0, None
+        return 0.0, None, 0.0, 0.0
 
     async def _run_charge_plan(self, mqtt, cfg: dict, slot: str, today: date,
                                 zone: ZoneInfo, holidays: set[date], from_t, write: bool) -> tuple[bool, bool]:
@@ -1288,6 +1672,18 @@ class Runner:
         weekday" and "on a weekend" side by side rather than only
         whichever one today happens to be. Only today's own kind's
         breakdown is ever actually applied to hardware.
+
+        Each kind's breakdown comes from one of two formulas, chosen per
+        kind by whether charge_plan.window1_target_pct has an entry for
+        it: normally charge_planner.compute() (deficit + an ESTIMATED
+        usage_window draw, blended across the whole day); if a target %
+        is configured for this kind, charge_planner.compute_target()
+        instead, which only ever applies at the midnight slot and targets
+        a fixed battery level by Window 1's end directly rather than
+        estimating -- see that function's docstring for why (an estimate
+        from the most recent comparable day can be badly wrong when
+        conditions actually changed, e.g. weather). See the per-kind loop
+        below for exactly how each is invoked.
 
         `today` is the PLAN date, not necessarily the real calendar date:
         _charge_plan_loop passes tomorrow's date here once today's own
@@ -1299,13 +1695,17 @@ class Runner:
         leaving it to be inferred. Every "today"/"today_kind" reference
         below means the PLAN date throughout, not literally today.
 
-        `from_t` is the
-        clock time this run is FROM: 00:00 for the midnight slot (every
-        off-peak window counts in full), or whichever charge_plan.
-        recompute_times entry is the current anchor for the recompute slot
-        (only the portion of today's windows at/after that time counts,
-        for both hours and forecast solar) -- the same for both kinds,
-        since it's a function of clock time, not day type.
+        `from_t` is the clock time this run is FROM -- only the portion of
+        today's windows at/after that time counts, for both hours_remaining
+        and the forecast solar clip, the same for both kinds since it's a
+        function of clock time, not day type. This is the ACTUAL current
+        time-of-day for an in-progress plan_date (so hours/solar remaining
+        count down continuously between anchors, not just at each one), or
+        00:00 for a next-day preview (plan_date hasn't started yet, so
+        "now" doesn't apply -- see _charge_plan_loop). NOT the same as the
+        anchor slot is keyed on below -- slot/usage_ah and the write
+        throttle are still governed by the discrete recompute schedule,
+        only hours/solar tracking real time.
 
         A preview run (write=False) reuses the last fetched forecast
         (self._last_forecast, refreshed every FORECAST_INTERVAL_S by
@@ -1339,36 +1739,205 @@ class Runner:
             LOG.warning("charge_plan: device %r not found or not writable", cfg.get("device"))
             return False, False
 
-        bank = derive.bank_join(self.derive_state)
+        # Read the cache _publish_bank fills once per poll tick, NOT a
+        # fresh derive.bank_join(self.derive_state) call here -- see
+        # _publish_bank's docstring for why calling it directly from this
+        # unsynchronized timer could catch a straddled, still-mid-update
+        # snapshot and report "not available" for an extended stretch even
+        # though the poll loop's own view was fine the whole time.
+        bank = self._last_bank
         if not bank or "remaining_ah" not in bank["fields"] or "nominal_ah" not in bank["fields"]:
             packs = [(name, p["tick_ts"], sorted(p["fields"].keys()))
                      for name, p in self.derive_state._last.items() if p["tags"].get("role") == "battery"]
             LOG.warning("charge_plan: bank Ah not available yet -- skipping this run, will retry (bank=%r packs=%r)",
                         bank, packs)
             return False, False
-        remaining_ah = bank["fields"]["remaining_ah"]
+        # Prefer our own amp-hour count over the packs' reported figure.
+        #
+        # The Cubix packs derive theirs through a factory-broken capacity
+        # table and it sticks: measured frozen at 15.49 Ah for 110 minutes
+        # on the night of 2026-10-05 while cells fell 3231 -> 3187 mV and
+        # current kept flowing, leaving each pack reporting ~10 Ah more
+        # charge than it held, right through the overnight low this planner
+        # sizes against. The count follows the shunt instead and tracked the
+        # EG4 LL-S -- whose own counter is sound -- to within 1 Ah across the
+        # same 13.6 hours, so the disagreement is theirs, not ours.
+        #
+        # Falls back to the reported figure whenever the count is not
+        # trustworthy: before its first anchor, or after a sampling gap
+        # (coulomb_valid False, see derive.DeriveState.coulomb_count). The
+        # fallback is the worse number but it is always present, and a
+        # planner that declines to run is worse than one running on the
+        # pessimistic input. Which source was used rides along in the
+        # published payload rather than being inferred downstream.
+        coulomb_ah = bank["fields"].get("coulomb_remaining_ah")
+        if bank["fields"].get("coulomb_valid") and isinstance(coulomb_ah, (int, float)):
+            remaining_ah, ah_source = coulomb_ah, "counted"
+        else:
+            remaining_ah, ah_source = bank["fields"]["remaining_ah"], "bms"
         nominal_ah = bank["fields"]["nominal_ah"]
 
         fresult = None
-        try:
-            lat, lon = self.site_cfg.get("lat"), self.site_cfg.get("lon")
-            if write and lat is not None and lon is not None:
-                tz_name = self.site_cfg.get("tz") or "UTC"
-                raw = await forecast.fetch_raw(self._http, lat, lon, tz_name)
-                fresult = forecast.model(raw, tz_name)
-                self._last_forecast = fresult   # keep the preview's cache fresh too
-            elif not write:
+        lat, lon = self.site_cfg.get("lat"), self.site_cfg.get("lon")
+        if write and lat is not None and lon is not None:
+            tz_name = self.site_cfg.get("tz") or "UTC"
+            # A few quick retries, then the forecast the 15-minute loop
+            # already holds, and only then zero. Treating solar as zero is
+            # the most expensive way to be wrong: on 2026-10-17 a single
+            # Open-Meteo 503 at midnight priced a whole 14-hour weekend
+            # window as if no sun would rise, asked for 18 A instead of
+            # ~15, and put ~28 Ah more into the bank by 10:00 than solar
+            # needed it to -- while a forecast fetched minutes earlier sat
+            # unused in self._last_forecast. The cached series carries
+            # absolute timestamps and at least 48 h ahead, so a copy up to
+            # an hour or so old describes today's window perfectly well.
+            for attempt in range(3):
+                try:
+                    raw = await forecast.fetch_raw(self._http, lat, lon, tz_name)
+                    fresult = forecast.model(raw, tz_name)
+                    self._last_forecast = fresult   # keep the preview's cache fresh too
+                    break
+                except Exception as e:
+                    LOG.warning("charge_plan: forecast fetch attempt %d/3 failed: %s",
+                                attempt + 1, e)
+                    if attempt < 2:
+                        await asyncio.sleep(10)
+            if fresult is None and self._last_forecast is not None:
                 fresult = self._last_forecast
-        except Exception as e:
-            LOG.warning("charge_plan: forecast fetch failed, treating solar as 0: %s", e)
+                LOG.warning("charge_plan: using the forecast cached by the "
+                            "15-minute loop instead of a fresh fetch")
+            if fresult is None:
+                LOG.warning("charge_plan: no forecast available at all, "
+                            "treating solar as 0")
+        elif not write:
+            fresult = self._last_forecast
 
         today_kind = automation.day_kind(today, holidays)
+        target_pcts = cfg.get("window1_target_pct") or {}
+        target2_pcts = cfg.get("window2_target_pct") or {}
+
+        async def solar_for(windows: list) -> tuple[float, float]:
+            """(solar_kwh, solar_hours) over just `windows`, from the same
+            fresult every kind/window scope this tick shares -- a small
+            helper since window1/window2 previews below need this restricted
+            to their own single window, same as the full-windows_k callers."""
+            if not fresult:
+                return 0.0, 0.0
+            return (charge_planner.solar_kwh_for_windows(fresult["series"], today, windows, from_t, zone),
+                    charge_planner.solar_hours_for_windows(fresult["series"], today, windows, from_t, zone))
+
         by_kind = {}
         for kind in ("weekday", "weekend_or_holiday"):
             windows_k = charge_planner.windows_for_kind(cfg.get("windows") or {}, kind)
+            target_pct = target_pcts.get(kind)
+            target2_pct = target2_pcts.get(kind)
+
+            # Window 1 / Window 2 previews -- ALWAYS computed (continuously,
+            # from real time, same as everything else) whenever this kind
+            # has a target configured, so the Config/Settings pages can
+            # show both side by side rather than only whichever one
+            # happens to govern the CURRENT slot. window1_calc doubles as
+            # the actual midnight-slot write breakdown below (same
+            # formula, same inputs) -- computed once here rather than
+            # twice. Purely additional otherwise: by_kind[kind]'s own
+            # top-level fields still drive the actual write exactly as
+            # before; nothing here changes write behavior.
+            #
+            # Window 1: compute_target() -- shown even outside the
+            # midnight slot (it just naturally reads 0 hours remaining
+            # once Window 1 has passed, same as any other continuous
+            # countdown here).
+            #
+            # Window 2: restricted to just window 2's own hours, usage_ah
+            # forced to 0 -- Window 2 always starts after usage_window
+            # ends, so there is never anything to estimate for it, the
+            # same reasoning recompute's usage_ah=0 cut uses. With
+            # window2_target_pct set for this kind it's compute_target()
+            # aiming at that % by Window 2's end; otherwise compute(),
+            # which aims at 100% of nominal. This is what a recompute
+            # anchor actually computes once it's reached
+            # (hours_remaining_from(windows_k, from_t) collapses to
+            # Window 2 alone by then anyway); showing it continuously just
+            # makes that visible before the anchor, not only after. Only
+            # meaningful with a real second window, hence len(...) >= 2.
+            window1_calc = window2_calc = None
+            if target_pct and windows_k:
+                w1 = [windows_k[0]]
+                hours_w1 = charge_planner.hours_remaining_from(w1, from_t)
+                solar_kwh_w1, solar_hours_w1 = await solar_for(w1)
+                window1_calc = charge_planner.compute_target(
+                    remaining_ah=remaining_ah, nominal_ah=nominal_ah, target_pct=target_pct,
+                    solar_kwh=solar_kwh_w1, nominal_voltage_v=cfg.get("nominal_voltage_v") or 51.2,
+                    hours_remaining=hours_w1,
+                    min_a=cfg.get("min_a", 0), max_a=cfg.get("max_a", 45),
+                    baseline_load_w=cfg.get("baseline_load_w") or 0.0,
+                    solar_hours=solar_hours_w1,
+                )
+            if (target_pct or target2_pct) and len(windows_k) >= 2:
+                w2 = [windows_k[1]]
+                hours_w2 = charge_planner.hours_remaining_from(w2, from_t)
+                solar_kwh_w2, solar_hours_w2 = await solar_for(w2)
+                common = dict(
+                    remaining_ah=remaining_ah, nominal_ah=nominal_ah,
+                    solar_kwh=solar_kwh_w2, nominal_voltage_v=cfg.get("nominal_voltage_v") or 51.2,
+                    hours_remaining=hours_w2,
+                    min_a=cfg.get("min_a", 0), max_a=cfg.get("max_a", 45),
+                    baseline_load_w=cfg.get("baseline_load_w") or 0.0,
+                    solar_hours=solar_hours_w2,
+                )
+                window2_calc = (charge_planner.compute_target(target_pct=target2_pct, **common)
+                                if target2_pct else charge_planner.compute(usage_ah=0.0, **common))
+
+            # window1_target_pct at the midnight slot. (A recompute anchor
+            # that is still inside Window 1 -- a single-window day -- uses
+            # the same target via the recompute block just below.) Only
+            # gates on `slot`, not on `now` directly -- from_t already
+            # reflects real time for an in-progress plan (see the caller),
+            # so this naturally stops contributing once window 1 has ended,
+            # the same way the estimate path's usage taper does.
+            if slot == "midnight" and target_pct and windows_k:
+                by_kind[kind] = dict(window1_calc, usage_source_date=None, usage_ah=0.0,
+                                      usage_ah_full=0.0, usage_fraction=0.0, calc_mode="window1_target",
+                                      window1=window1_calc, window2=window2_calc)
+                continue
+            # Recompute anchors honor the target of whichever window they
+            # fall INSIDE (or the next one ahead): Window 2's target when
+            # the anchor is in Window 2 -- the weekday case, where every
+            # recompute lands after Window 1 has ended -- and Window 1's
+            # own target when the anchor is still in Window 1, which is
+            # every recompute on a single-window day. This used to apply
+            # only the Window 2 target and only with two windows, so on a
+            # weekend (one 00:00-14:00 window, all anchors inside it) every
+            # recompute fell through to the estimate path below and re-
+            # planned to 100% -- charging past the 90% the midnight write
+            # had correctly aimed for. The estimate path is now only for a
+            # window with no target set at all.
+            if slot == "recompute" and windows_k:
+                idx = charge_planner.active_window_index(windows_k, from_t)
+                t = target_pct if idx == 0 else target2_pct
+                if t:
+                    if idx == 1 and window2_calc is not None:
+                        calc = window2_calc
+                    else:
+                        w = [windows_k[idx]]
+                        solar_kwh_w, solar_hours_w = await solar_for(w)
+                        calc = charge_planner.compute_target(
+                            remaining_ah=remaining_ah, nominal_ah=nominal_ah, target_pct=t,
+                            solar_kwh=solar_kwh_w, nominal_voltage_v=cfg.get("nominal_voltage_v") or 51.2,
+                            hours_remaining=charge_planner.hours_remaining_from(w, from_t),
+                            min_a=cfg.get("min_a", 0), max_a=cfg.get("max_a", 45),
+                            baseline_load_w=cfg.get("baseline_load_w") or 0.0,
+                            solar_hours=solar_hours_w,
+                        )
+                    by_kind[kind] = dict(calc, usage_source_date=None, usage_ah=0.0,
+                                          usage_ah_full=0.0, usage_fraction=0.0,
+                                          calc_mode="window1_target" if idx == 0 else "window2_target",
+                                          window1=window1_calc, window2=window2_calc)
+                    continue
+
             hours_remaining = charge_planner.hours_remaining_from(windows_k, from_t)
-            usage_ah, usage_source = await self._charge_plan_usage_ah(
-                cfg, kind, slot, today, zone, holidays)
+            usage_ah, usage_source, usage_ah_full, usage_fraction = await self._charge_plan_usage_ah(
+                cfg, kind, slot, today, zone, holidays, from_t)
             solar_kwh, solar_hours = 0.0, 0.0
             if fresult:
                 solar_kwh = charge_planner.solar_kwh_for_windows(
@@ -1383,7 +1952,21 @@ class Runner:
                 baseline_load_w=cfg.get("baseline_load_w") or 0.0,
                 solar_hours=solar_hours,
             )
-            by_kind[kind] = dict(breakdown, usage_source_date=usage_source)
+            # target_pct rides along even on this (estimate-formula) path --
+            # not just None -- so a kind that has window1_target_pct
+            # configured is identifiable as such at EVERY slot, not only
+            # the midnight tick that actually used compute_target.
+            # At recompute this branch is still what runs even for a
+            # target-mode kind (usage_ah is correctly 0 there regardless of
+            # mode -- recompute's cut doesn't depend on which midnight
+            # formula ran), but the dashboard has no reason to show a
+            # "+ usage: 0.0 Ah" line for a kind that no longer uses the
+            # usage-estimate concept at all -- see the UI's target_pct
+            # check, not calc_mode, for whether to render that line.
+            by_kind[kind] = dict(breakdown, usage_source_date=usage_source,
+                                  usage_ah_full=usage_ah_full, usage_fraction=usage_fraction,
+                                  target_pct=target_pct, target_ah=None, calc_mode="estimate",
+                                  window1=window1_calc, window2=window2_calc)
 
         result: dict = {}
         ok = None
@@ -1422,6 +2005,9 @@ class Runner:
             "applied_a": today_breakdown["applied_a"],
             "write_ok": ok, "write_error": result.get("error"), "write_unchanged": unchanged,
             "device": dev.name, "key": cfg["key"], "ts": round(time.time(), 3),
+            "ah_source": ah_source,
+            "bank_remaining_ah_bms": bank["fields"].get("remaining_ah"),
+            "bank_remaining_ah_counted": bank["fields"].get("coulomb_remaining_ah"),
         }
         try:
             await mqtt.publish(f"{self.base_topic}/derived/charge_plan",

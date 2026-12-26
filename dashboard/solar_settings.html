@@ -154,12 +154,6 @@ dialog .row{display:flex;gap:10px;justify-content:flex-end}
 <div id="groups"></div>
 
 <div class="card">
-  <h2>Automated grid-charge planner</h2>
-  <div class="sub">Previews this calculation continuously (about once a minute) regardless of whether it's enabled, so you can see what it WOULD do before turning it on. Only actually writes Setting 6's AC charge current (above) twice a day -- once at midnight (estimated), once at the recompute time (actual) -- and only when enabled on the Config page. See app/charge_planner.py.</div>
-  <div id="chargePlanBody">no data yet -- waiting for the first tick</div>
-</div>
-
-<div class="card">
   <h2>Activity</h2>
   <div class="log" id="log"></div>
 </div>
@@ -194,7 +188,6 @@ const CFG = {
   stateTopic: "energy/derived/inverter_1",
   setTopic:   "energy/inverter_1/set",
   resultTopic:"energy/inverter_1/set/result",
-  chargePlanTopic: "energy/derived/charge_plan",
 };
 
 /* The UI mirrors the register map's limits. The poller validates
@@ -451,75 +444,6 @@ function log(msg, cls=""){
   const t = new Date().toLocaleTimeString();
   el.insertAdjacentHTML("afterbegin",
     `<div><span class="t">${t}</span> <span class="${cls}">${msg}</span></div>`);
-}
-
-// Lays out app/charge_planner.py's compute() step by step -- every number
-// that went into the last write, not just the final amps, so a wrong
-// result can be sanity-checked the same way this page insists a register
-// decode be sanity-checked, rather than just trusted because it appeared
-// in a text box. See energy/derived/charge_plan (retained).
-// One kind's breakdown (b = by_kind.weekday or by_kind.weekend_or_holiday).
-// isToday marks whichever one actually governs right now -- the other is a
-// pure hypothetical (still computed from the SAME live bank/forecast, just
-// against that kind's own windows and its own historical usage estimate).
-function chargePlanKindBlock(b, kind, isToday, cp){
-  if (!b) return `<div class="calc"><div style="color:var(--muted)">no windows configured for ${kind.replace(/_/g," ")}</div></div>`;
-  // Only the midnight slot ever estimates this term -- once we're at any
-  // recompute anchor, the usage window has already happened and its
-  // effect is already baked into remaining_ah above, so it's correctly
-  // zero here rather than being counted twice.
-  const usageNote = cp.slot === "recompute"
-    ? "(already reflected in current battery state -- not double-counted)"
-    : b.usage_source_date
-      ? `(estimate, from ${b.usage_source_date})`
-      : "(no history yet -- treated as 0)";
-  let write = `<span style="color:var(--muted)">not applied here -- ${isToday ? "would be" : "hypothetical, not today"}</span>`;
-  if (isToday){
-    write = cp.mode !== "applied"
-      ? `<span style="color:var(--muted)">preview only -- not written (enable charge_plan to apply)</span>`
-      : cp.write_unchanged
-        ? `<span class="ok">already ${cp.applied_a} A -- no write needed</span>`
-        : cp.write_ok
-          ? `<span class="ok">wrote ${cp.applied_a} A</span>`
-          : `<span class="warn">write FAILED: ${cp.write_error || "unknown error"}</span>`;
-  }
-  return `
-    <div class="calc">
-      <div>Bank: ${b.remaining_ah} / ${b.nominal_ah} Ah &rarr; deficit ${b.deficit_ah} Ah</div>
-      <div>+ usage: ${b.usage_ah} Ah ${usageNote}</div>
-      <div>&minus; solar forecast: ${b.solar_ah_gross} Ah gross (${b.solar_kwh} kWh &divide; ${b.nominal_voltage_v} V) &minus; ${b.baseline_ah} Ah baseline load (${b.baseline_load_w} W &times; ${b.solar_hours} daylight h) = ${b.solar_ah} Ah net</div>
-      <div>= needed ${b.needed_ah} Ah &divide; ${b.hours_remaining} h remaining = ${b.raw_a} A</div>
-      <div>clamped to [${b.min_a}, ${b.max_a}] A &rarr; <b>${b.applied_a} A</b></div>
-      <div style="margin-top:4px">${write}</div>
-    </div>`;
-}
-
-function renderChargePlan(cp){
-  const host = $("chargePlanBody");
-  if (!cp || !cp.by_kind){ host.textContent = "no data yet"; return; }
-  const when = cp.ts ? new Date(cp.ts*1000).toLocaleString() : "?";
-  // Once today's own off-peak windows have ended, the loop previews
-  // TOMORROW's midnight run instead of a stale "nothing left" snapshot --
-  // cp.date/cp.today_kind are tomorrow's in that state, flagged explicitly
-  // rather than left to be inferred from a date comparison.
-  const planLabel = cp.is_next_day_preview ? "tomorrow" : "today";
-  host.innerHTML = `
-    <div style="margin-bottom:8px">
-      <b>${cp.is_next_day_preview ? "Next midnight" : cp.slot === "midnight" ? "Midnight phase (estimated)" : "Recompute phase (actual)"}</b>
-      ${cp.mode === "applied" ? "applied" : "previewed"} ${when} -- ${planLabel} is ${cp.date}, a ${(cp.today_kind||"").replace(/_/g," ")}
-    </div>
-    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:14px">
-      <div>
-        <div style="font-family:var(--mono);font-size:10.5px;color:var(--dim);margin-bottom:4px">
-          WEEKDAY ${cp.today_kind==="weekday" ? `&larr; ${planLabel}` : ""}</div>
-        ${chargePlanKindBlock(cp.by_kind.weekday, "weekday", cp.today_kind==="weekday", cp)}
-      </div>
-      <div>
-        <div style="font-family:var(--mono);font-size:10.5px;color:var(--dim);margin-bottom:4px">
-          WEEKEND / HOLIDAY ${cp.today_kind==="weekend_or_holiday" ? `&larr; ${planLabel}` : ""}</div>
-        ${chargePlanKindBlock(cp.by_kind.weekend_or_holiday, "weekend_or_holiday", cp.today_kind==="weekend_or_holiday", cp)}
-      </div>
-    </div>`;
 }
 
 function timeShim(key){
@@ -920,7 +844,6 @@ function connect(){
     $("dot").className = "dot on"; $("linkTxt").textContent = "live";
     client.subscribe(CFG.stateTopic);
     client.subscribe(CFG.resultTopic);
-    client.subscribe(CFG.chargePlanTopic);
   });
   client.on("close",  () => { $("dot").className="dot stale"; $("linkTxt").textContent="offline"; });
   client.on("error",  e => log("mqtt: "+(e.message||e), "err"));
@@ -929,7 +852,6 @@ function connect(){
     let d; try { d = JSON.parse(buf.toString()); } catch { return; }
 
     if (String(topic) === CFG.stateTopic){ state = d; paint(); return; }
-    if (String(topic) === CFG.chargePlanTopic){ renderChargePlan(d); return; }
 
     // write result
     if (d.request_id && d.request_id !== awaiting) return;   // stale
