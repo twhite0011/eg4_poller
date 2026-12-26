@@ -102,15 +102,31 @@ charge_plan: {}   # see app/charge_planner.py -- schema reference below
 # ONE section, not a list like automations above -- there's only one bank
 # and one grid-charge-current register to drive. Computes and writes `key`
 # (must be a `writable: true` register, min/max still enforced from the
-# register map same as any other write) at midnight (usage_ah is an
-# ESTIMATE, the same weekday/weekend gap measured on the most recent
-# comparable day) and again at each of recompute_times (usage_ah drops to
-# 0 -- by then usage_window has already happened and its effect is
+# register map same as any other write) once at each of recompute_times
+# ("00:00" gets an ESTIMATE for usage_ah -- the same weekday/weekend gap
+# measured on the most recent comparable day -- any other time gets 0,
+# since by then usage_window has already happened and its effect is
 # already reflected in the live battery state, so counting it again would
 # double it; the solar forecast is what gets re-fetched fresh at each
 # recompute, rather than reusing the last hourly cache) -- see the module
-# docstring for the exact formula. Runs server-side, same validated write
-# path (and same arm-lock bypass, for the same reason) as automations.
+# docstring for the exact formula. Between "00:00" and usage_window's end,
+# the usage estimate scales DOWN continuously as usage_window itself plays
+# out (see charge_planner.usage_fraction_remaining) -- e.g. thirty minutes
+# into a 06:00-10:00 window only 3.5 of the 4 hours' worth is still ahead
+# of us, so only 87.5% of the estimate still gets added on top of the
+# deficit; the recompute cut above is just where that ramp reaches 0.
+# Runs server-side, same validated write path (and same arm-lock bypass,
+# for the same reason) as automations.
+#
+# A write fires ONLY on a live-observed transition to a new entry in
+# recompute_times while the poller keeps running -- never as a catch-up
+# for whatever entry already happened to be current when it (re)started
+# (e.g. the restart a Config-page save itself triggers, landing a few
+# minutes after a time the very same save just added). "00:00" is NOT
+# implicit -- include it explicitly below for a midnight run; leaving it
+# out just means the plan does nothing until the first listed time each
+# day, same as any other configured time it's a few minutes early or late
+# for turns into "wait for the next one," not "run it retroactively."
 #
 # charge_plan:
 #   enabled: true
@@ -146,9 +162,36 @@ charge_plan: {}   # see app/charge_planner.py -- schema reference below
 #     # during this gap that this design currently never credits anywhere.
 #     # If that ever stops being true, this is the assumption to revisit.
 #   usage_window: ["06:00", "10:00"]   # the protected/measured morning gap
-#   recompute_times: ["10:00", "11:00", "12:00", "13:00"]
-#     # each >= usage_window's end -- re-evaluates hourly through the
-#     # off-peak window rather than locking in whatever the first recompute
-#     # produced, in case that one over- or under-estimated. A single
-#     # string ("10:00") is also accepted for a config written before this
+#   recompute_times: ["00:00", "10:00", "11:00", "12:00", "13:00"]
+#     # the COMPLETE list of times the plan computes and writes at -- see
+#     # above for why "00:00" has to be listed explicitly if a midnight
+#     # run is wanted, and why nothing here is a catch-up. Entries after
+#     # "00:00" should be >= usage_window's end -- re-evaluates hourly
+#     # through the off-peak window rather than locking in whatever the
+#     # first recompute produced, in case that one over- or under-
+#     # estimated. A single string ("10:00") is also accepted for a config
+#     # written before this
 #     # became a list.
+#   window1_target_pct: {weekday: 80}
+#     # Per-kind opt-in (weekday here, weekend_or_holiday left unset --
+#     # add it too if wanted there). When set for a kind, that kind's
+#     # MIDNIGHT write stops estimating usage_window's draw altogether and
+#     # instead targets this % of nominal_ah by the end of that kind's
+#     # first window directly -- see charge_planner.compute_target.
+#     # The estimate (the same protected-window gap measured on the most
+#     # recent comparable day) can be badly wrong when conditions actually
+#     # changed day to day -- a mild Friday underestimating a much hotter
+#     # Monday's AC load, say -- and since window 1's rate is the only
+#     # thing the midnight write actually controls in practice (the first
+#     # recompute anchor always overrides whatever midnight set before
+#     # window 2 even starts), blending in a shaky guess about window 2
+#     # never bought window 1 anything but risk. Unset (the default) keeps
+#     # the estimate-based behavior for that kind.
+#   window2_target_pct: {weekday: 90}
+#     # Same idea for the RECOMPUTE anchors (window 2), per kind. Every
+#     # recompute anchor falls after usage_window ends, so only window 2
+#     # is ahead of it; without this the recompute targets 100% of
+#     # nominal_ah by window 2's end. Set it to stop short of full -- e.g.
+#     # to leave headroom for the next day's solar rather than paying
+#     # off-peak grid for the last few percent. Independent of
+#     # window1_target_pct: either, both, or neither can be set.

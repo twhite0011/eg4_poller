@@ -1,4 +1,4 @@
-"""The charge planner's battery total: complete, or unavailable -- never partial.
+"""The charge planner only plans on a complete, recent battery total.
 
 Needs no hardware, broker or database:
 
@@ -32,8 +32,6 @@ PLAN = {
 # Named rather than written inline: tools/check_secrets.py takes a dotted
 # decorator for a user@host and would block the commit.
 two_and_three = pytest.mark.parametrize("n_packs", [2, 3])
-mid_tick = pytest.mark.parametrize(
-    "n_packs, n_done", [(n, done) for n in (2, 3) for done in range(n + 1)])
 
 
 class FakeMqtt:
@@ -67,16 +65,17 @@ class Rig:
             return {"ok": True}
         self.runner.devices[0].write_holding = record
 
-    def read(self, pack, tick_ts, remaining=50.0, **override):
-        values = {"voltage": 52.0, "current": 5.0, "soc": 50,
-                  "remaining_ah": remaining, "nominal_ah": 100.0, **override}
-        asyncio.run(self.runner._derive_and_publish(self.mqtt, {
-            "device": pack, "tick_ts": tick_ts, "connected": True, "spans_ok": 1,
-            "tags": self.runner.tags[pack], "values": values}))
-
-    def read_all(self, tick_ts, **kw):
-        for p in self.packs:
-            self.read(p, tick_ts, **kw)
+    def tick(self, tick_ts, packs=None, **override):
+        """One poll tick that `packs` (default: all) answered."""
+        async def go():
+            for p in self.packs if packs is None else packs:
+                values = {"voltage": 52.0, "current": 5.0, "soc": 50,
+                          "remaining_ah": 50.0, "nominal_ah": 100.0, **override}
+                await self.runner._derive_and_publish(self.mqtt, {
+                    "device": p, "tick_ts": tick_ts, "connected": True, "spans_ok": 1,
+                    "tags": self.runner.tags[p], "values": values})
+            await self.runner._publish_bank(self.mqtt)
+        asyncio.run(go())
 
     def plan(self, monkeypatch, write=False):
         """Run the planner once. Returns (published, applied, Ah it used)."""
@@ -93,113 +92,69 @@ class Rig:
         monkeypatch.setattr(charge_planner, "compute", compute)
         return published, applied, (used[0] if used else None)
 
-    @property
-    def banks(self):
-        return self.mqtt.on("energy/derived/bank")
 
-
-@mid_tick
-def test_planner_mid_tick_uses_every_pack(monkeypatch, n_packs, n_done):
-    """The reported bug: the planner runs while some packs have answered the
-    current tick and others are still being read."""
+@two_and_three
+def test_complete_total_is_planned_and_written(monkeypatch, n_packs):
     rig = Rig(n_packs)
-    tick = time.time() - 1
-    rig.read_all(tick - INTERVAL)
-    for p in rig.packs[:n_done]:
-        rig.read(p, tick)
-
-    published, _, used = rig.plan(monkeypatch)
-    assert published
-    assert used == (50.0 * n_packs, 100.0 * n_packs)
+    rig.tick(time.time() - 1)
+    assert rig.plan(monkeypatch, write=True) == (True, True, (50.0 * n_packs, 100.0 * n_packs))
+    assert [k for k, _ in rig.writes] == [KEY]
 
 
 @two_and_three
-def test_total_never_mixes_ticks(monkeypatch, n_packs):
-    rig = Rig(n_packs)
-    tick = time.time() - 1
-    rig.read_all(tick - INTERVAL, remaining=50.0)
-    for p in rig.packs[:-1]:
-        rig.read(p, tick, remaining=60.0)
-    assert rig.plan(monkeypatch)[2][0] == 50.0 * n_packs
-    rig.read(rig.packs[-1], tick, remaining=60.0)
-    assert rig.plan(monkeypatch)[2][0] == 60.0 * n_packs
-
-
-@two_and_three
-def test_pack_that_never_reported_makes_total_unavailable(monkeypatch, caplog, n_packs):
-    """After a restart with one pack offline, the rest are not the bank."""
-    rig = Rig(n_packs)
-    for p in rig.packs[:-1]:
-        rig.read(p, time.time() - 1)
-
-    assert rig.plan(monkeypatch, write=True) == (False, False, None)
-    assert rig.writes == []
-    assert rig.banks == []
-    assert "bank Ah not available" in caplog.text
-    assert f"{rig.packs[-1]}: no reading" in caplog.text
-
-
-@two_and_three
-def test_pack_that_stops_makes_total_unavailable(monkeypatch, caplog, n_packs):
+def test_planner_between_two_packs_of_one_tick(monkeypatch, n_packs):
+    """The original "bank Ah not available" report: the planner's own timer
+    fires after some packs have answered this tick and before the rest."""
     rig = Rig(n_packs)
     now = time.time()
-    rig.read_all(now - 600)
-    n_before = len(rig.banks)
-    for p in rig.packs[:-1]:
-        rig.read(p, now - 1)
+    rig.tick(now - 1 - INTERVAL)
 
-    assert rig.plan(monkeypatch, write=True) == (False, False, None)
-    assert rig.writes == []
-    assert len(rig.banks) == n_before
-    assert f"{rig.packs[-1]}: last read 60" in caplog.text
-
-
-@two_and_three
-def test_every_pack_stopped_is_stale_not_current(monkeypatch, n_packs):
-    """Packs that agree with each other can still all be old."""
-    rig = Rig(n_packs)
-    rig.read_all(time.time() - 600)
-    assert rig.plan(monkeypatch, write=True) == (False, False, None)
-    assert rig.writes == []
-
-
-@two_and_three
-def test_read_without_ah_uses_last_complete_total_or_none(monkeypatch, n_packs):
-    """A JBD poll can return cells but no basic block, so no Ah."""
-    rig = Rig(n_packs)
-    tick = time.time() - 1
-    for p in rig.packs[:-1]:
-        rig.read(p, tick)
-    rig.read(rig.packs[-1], tick, remaining=None, nominal_ah=None)
-    assert rig.plan(monkeypatch)[0] is False
-
-    rig = Rig(n_packs)
-    rig.read_all(tick - INTERVAL)
-    for p in rig.packs[:-1]:
-        rig.read(p, tick)
-    rig.read(rig.packs[-1], tick, remaining=None, nominal_ah=None)
+    async def one_pack_lands():
+        await rig.runner._derive_and_publish(rig.mqtt, {
+            "device": rig.packs[0], "tick_ts": now - 1, "connected": True, "spans_ok": 1,
+            "tags": rig.runner.tags[rig.packs[0]],
+            "values": {"voltage": 52.0, "current": 5.0, "remaining_ah": 60.0, "nominal_ah": 100.0}})
+    asyncio.run(one_pack_lands())
     assert rig.plan(monkeypatch)[2] == (50.0 * n_packs, 100.0 * n_packs)
+
+
+@two_and_three
+def test_pack_silent_since_startup_stops_the_plan(monkeypatch, caplog, n_packs):
+    rig = Rig(n_packs)
+    rig.tick(time.time() - 1, rig.packs[:-1])
+    assert rig.plan(monkeypatch, write=True) == (False, False, None)
+    assert rig.writes == []
+    if n_packs == 3:   # two packs leave a single one, which bank_join itself refuses
+        assert "2 of 3 packs" in caplog.text and "pack_3 never" in caplog.text
+
+
+@two_and_three
+def test_pack_that_went_offline_stops_the_plan(monkeypatch, caplog, n_packs):
+    rig = Rig(n_packs)
+    now = time.time()
+    rig.tick(now - 600)
+    rig.tick(now - 1, rig.packs[:-1])
+    assert rig.plan(monkeypatch, write=True) == (False, False, None)
+    assert rig.writes == []
+    if n_packs == 3:
+        assert "2 of 3 packs" in caplog.text
+        # ...while the dashboard still gets the packs that do answer.
+        assert rig.mqtt.on("energy/derived/bank")[-1]["pack_count"] == 2
+    rig.tick(time.time())
+    assert rig.plan(monkeypatch, write=True)[1] is True
+
+
+@two_and_three
+def test_every_pack_silent_is_stale_not_current(monkeypatch, caplog, n_packs):
+    rig = Rig(n_packs)
+    rig.tick(time.time() - 600)
+    rig.tick(time.time(), [])   # nobody answered; bank_join repeats the old readings
+    assert rig.plan(monkeypatch, write=True) == (False, False, None)
+    assert rig.writes == []
+    assert "s old, limit 30s" in caplog.text
 
 
 def test_slow_poll_interval_is_not_mistaken_for_stale(monkeypatch):
     rig = Rig(2, interval=120)
-    rig.read_all(time.time() - 119)
+    rig.tick(time.time() - 119)
     assert rig.plan(monkeypatch)[0] is True
-
-
-@two_and_three
-def test_published_bank_is_always_every_pack(n_packs):
-    rig = Rig(n_packs)
-    tick = time.time() - 9
-    for i in range(3):
-        rig.read_all(tick + i * INTERVAL)
-    assert len(rig.banks) == 3
-    assert {(b["pack_count"], b["nominal_ah"]) for b in rig.banks} == {(n_packs, 100.0 * n_packs)}
-
-
-def test_complete_total_is_written(monkeypatch):
-    rig = Rig(3)
-    rig.read_all(time.time() - 1)
-    published, applied, used = rig.plan(monkeypatch, write=True)
-    assert (published, applied, used) == (True, True, (150.0, 300.0))
-    assert [k for k, _ in rig.writes] == [KEY]

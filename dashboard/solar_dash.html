@@ -853,6 +853,13 @@ function connect(){
       }
       else if (dev === "bank") S.bank = d;
       else if (dev === "forecast") S.forecast = d;
+      // charge_plan is a real energy/derived/+ topic too (app/poller.py's
+      // charge planner) but not a device at all -- shaped nothing like a
+      // pack (no soc/voltage/current/cells_NN_mv), so it fell into this
+      // catch-all and rendered as a bogus zeroed-out "charge plan" pack
+      // card next to the real ones. This page doesn't show charge_plan
+      // data at all (see config.html/solar_settings.html for that).
+      else if (dev === "charge_plan") { /* ignored here on purpose */ }
       else S.packs[dev] = d;
     }
     setLink("on","live"); render();

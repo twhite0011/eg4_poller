@@ -79,13 +79,22 @@ def _f(x):
 
 
 def kwh_between(series: list[dict], start: datetime, end: datetime) -> float:
-    """Sum of forecast energy (kWh) for hours in `series` whose local
-    timestamp falls in [start, end). Each entry's "w" is a backward-hour
-    average (see model()'s docstring), so w * 1h = Wh directly, same as the
-    daily-total math above -- no separate integration needed. `start`/`end`
-    must be timezone-aware and in the same zone `series` was built with
-    (model()'s own `zone`), or the comparison silently means nothing."""
-    return round(sum(p["w"] / 1000 for p in series if start <= p["dt"] < end), 4)
+    """Sum of forecast energy (kWh) for `series` within [start, end), pro-
+    rated for an entry whose backward-hour span (p["dt"] - 1h, p["dt"]] --
+    see model()'s docstring) only partly overlaps the range -- a window
+    boundary falling mid-hour (e.g. `from_t` ticking forward continuously
+    between recompute anchors, see _charge_plan_loop) counts only the
+    fraction of that hour actually still ahead of it, not the whole hour
+    or none of it. `start`/`end` must be timezone-aware and in the same
+    zone `series` was built with (model()'s own `zone`), or the overlap
+    math silently means nothing."""
+    total = 0.0
+    for p in series:
+        p_start, p_end = p["dt"] - timedelta(hours=1), p["dt"]
+        overlap_s = (min(p_end, end) - max(p_start, start)).total_seconds()
+        if overlap_s > 0:
+            total += p["w"] / 1000 * (overlap_s / 3600)
+    return round(total, 4)
 
 
 async def fetch_raw(session: aiohttp.ClientSession, lat: float, lon: float, tz: str) -> dict:

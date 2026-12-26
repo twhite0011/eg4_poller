@@ -58,26 +58,25 @@ MAX_DT_S = 60
 # stops a stalled device from quietly skewing the bank total.
 MAX_SKEW_S = 2.0
 
-# How old the last complete bank Ah reading may be and still be planned on.
-# Capacity moves slowly (45 A for 60 s is under 1 Ah), so this rides out a
-# few failed polls without ever acting on a bank that stopped reporting.
-MAX_BANK_AH_AGE_S = 60
+# A pack silent for longer than this is OFFLINE, not merely out of sync, and
+# is dropped from the bank until it reports again. Without this, a pack that
+# lost its link stayed in _last with its final tick_ts forever, and the
+# every-pack-fresh check in bank_join never passed again -- the bank stopped
+# publishing for the whole outage, and the dashboard showed 0 W and no SOC.
+# Six missed 5 s ticks: well past any same-tick jitter, well short of a real
+# outage. Eviction is a read-time filter, not a delete: the stale entry stays
+# in _last, and the pack simply reappears the moment transform() stashes a
+# fresh reading for it on reconnect.
+OFFLINE_S = 30.0
 
 
 class DeriveState:
     """Per-device state carried between polls. Two independent stores:
     _energy (integration accumulators, keyed by an integration key -- "pv"
     or a device name) and _last (each device's most recent derived fields,
-    keyed by device name, used by bank_join to find and join packs).
+    keyed by device name, used by bank_join to find and join packs)."""
 
-    `packs` names every battery that makes up the bank. It has to come from
-    the config: a pack that has not reported since startup is missing from
-    _last, so _last alone cannot tell a whole bank from part of one."""
-
-    def __init__(self, packs: list[str]):
-        self.packs = list(packs)
-        # The newest complete Ah totals bank_join produced -- see bank_ah.
-        self._bank_ah: dict[str, float] | None = None
+    def __init__(self):
         self._energy: dict[str, dict[str, float]] = {}
         self._last: dict[str, dict[str, Any]] = {}
         # device -> (problem, fault_signature) as of the last poll -- lets
@@ -321,20 +320,33 @@ def last_value(state: DeriveState, device: str, key: str) -> Any | None:
 
 
 def bank_join(state: DeriveState) -> dict | None:
-    """Aggregate every battery pack, or return None if any of them has no
-    reading within MAX_SKEW_S of the newest -- a sum over some of the packs
-    looks exactly like a smaller bank, so it is never returned.
+    """Aggregate every battery pack whose tick_ts is within MAX_SKEW_S of
+    the newest. Called once per tick, after every device's transform().
 
-    Called after EACH device's transform(), so None is routine: it is the
-    answer from the moment the first pack finishes a tick until the last one
-    does. Anything not running right after a transform() (the charge planner)
-    must use bank_ah() instead, or it will land in that gap."""
-    fresh = [state._last[name] for name in state.packs if name in state._last]
-    if len(fresh) < 2 or len(fresh) < len(state.packs):
+    Requires EVERY pack this state has ever seen to be fresh -- not just
+    "at least 2" -- ported from the original Node-RED flow's 02_bank_join
+    (node_red_flow/flows.json), which used to accept any 2-of-N as good
+    enough and got bitten by it: the packs' state updates land a few
+    hundred ms apart even on a shared tick, so requiring only 2 let this
+    publish a PARTIAL sum the instant any two agreed, then republish the
+    correct full sum a moment later once the rest caught up -- a phantom
+    oscillation that was never a real change, just two different subsets
+    of the same tick. Requiring the full set closes that; the cost is an
+    honest "no update" during a brief startup window (before every pack's
+    first-ever reading) or while a pack is genuinely offline, rather than
+    a silently wrong sum missing a pack -- but only a BRIEF one: a pack
+    silent past OFFLINE_S is evicted and the rest carry on (pack_count
+    shows the shortfall), rather than freezing the bank for the outage."""
+    seen = [p for p in state._last.values() if p["tags"].get("role") == "battery"]
+    if not seen:
+        return None
+    newest = max(p["tick_ts"] for p in seen)
+    packs = [p for p in seen if newest - p["tick_ts"] <= OFFLINE_S]
+    if len(packs) < 2:
         return None
 
-    newest = max(p["tick_ts"] for p in fresh)
-    if any(newest - p["tick_ts"] > MAX_SKEW_S for p in fresh):
+    fresh = [p for p in packs if newest - p["tick_ts"] <= MAX_SKEW_S]
+    if len(fresh) < len(packs):
         return None
 
     def total(f):
@@ -369,9 +381,6 @@ def bank_join(state: DeriveState) -> dict | None:
         fields["remaining_ah"] = round(total("remaining_ah"), 2)
     if have("nominal_ah"):
         fields["nominal_ah"] = round(total("nominal_ah"), 2)
-    if "remaining_ah" in fields and "nominal_ah" in fields:
-        state._bank_ah = {"remaining_ah": fields["remaining_ah"],
-                          "nominal_ah": fields["nominal_ah"], "tick_ts": newest}
 
     # Bank SOC weighted by pack capacity -- a plain average is wrong the
     # moment the packs differ in size.
@@ -433,30 +442,3 @@ def bank_join(state: DeriveState) -> dict | None:
         "tags": {"role": "bank"},
         "tick_ts": newest,
     }
-
-
-def bank_ah(state: DeriveState, now: float, max_age_s: float = MAX_BANK_AH_AGE_S) -> dict | None:
-    """The bank's Ah totals from the last tick every pack answered, safe to
-    call at any moment, including while packs are mid-read. None if there is
-    no such tick within max_age_s of `now`."""
-    b = state._bank_ah
-    # abs(): a clock stepped backwards leaves a reading "from the future",
-    # whose real age is unknown.
-    if b is None or abs(now - b["tick_ts"]) > max_age_s:
-        return None
-    return b
-
-
-def describe_packs(state: DeriveState, now: float) -> str:
-    """One line on what each pack last reported, for logging why bank_ah
-    returned None."""
-    out = []
-    for name in state.packs:
-        p = state._last.get(name)
-        if p is None:
-            out.append(f"{name}: no reading since startup")
-            continue
-        missing = [f for f in ("remaining_ah", "nominal_ah") if f not in p["fields"]]
-        out.append(f"{name}: last read {now - p['tick_ts']:.0f}s ago"
-                   + (f" without {'/'.join(missing)}" if missing else ""))
-    return "; ".join(out) or "no batteries configured"
