@@ -1752,6 +1752,27 @@ class Runner:
             LOG.warning("charge_plan: bank Ah not available yet -- skipping this run, will retry (bank=%r packs=%r)",
                         bank, packs)
             return False, False
+        # bank_join only compares packs with each other, so once EVERY pack
+        # is silent it keeps returning their last readings, however old.
+        # Nothing says what the bank holds now, so leave the register alone
+        # and retry. The limit is two polls of the slowest pack if that is
+        # longer, so a long poll_interval does not look like an outage.
+        # abs(): a clock stepped backwards leaves a reading "from the
+        # future", whose real age is unknown.
+        packs = [n for n, t in self.tags.items() if t.get("role") == "battery"]
+        max_age = max([derive.OFFLINE_S, *(2 * self.intervals[n] for n in packs)])
+        age = time.time() - bank["tick_ts"]
+        if abs(age) > max_age:
+            LOG.warning("charge_plan: no battery has answered for %.0fs (limit %.0fs) -- "
+                        "skipping this run, will retry", age, max_age)
+            return False, False
+        # SOME packs silent is different: plan on the rest, since declining to
+        # run is worse (see below), but say so. A silent pack that is still
+        # wired in takes its share of the charge, so the rate comes out low.
+        if write and bank["fields"]["pack_count"] < len(packs):
+            LOG.warning("charge_plan: planning on %d of %d batteries (%s Ah nominal) -- "
+                        "the rest are not answering",
+                        bank["fields"]["pack_count"], len(packs), bank["fields"]["nominal_ah"])
         # Prefer our own amp-hour count over the packs' reported figure.
         #
         # The Cubix packs derive theirs through a factory-broken capacity
