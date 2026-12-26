@@ -61,7 +61,7 @@ tr:last-child td{border-bottom:none}
 <div class="card" style="margin-bottom:12px">
   <h2>What this tracks</h2>
   <div class="sub">
-    Cell-to-cell voltage spread across all three packs (cubix_1, cubix_2, lls_1),
+    Cell-to-cell voltage spread across all five packs (cubix_1 to cubix_4, and lls_1),
     trended over weeks rather than the live snapshot the main dashboard shows.
     The question this answers: is the passive balancer actually closing the gap
     between cells, or is a flat spread a real capacity mismatch balancing can
@@ -74,18 +74,14 @@ tr:last-child td{border-bottom:none}
 <div class="card">
   <!-- Full Grafana dashboard embed, same pattern as solar_dash.html's energy
        overview panel -- bare &kiosk hides the nav chrome but keeps the
-       dashboard's own time-range picker, so the 90d default here is
+       dashboard's own time-range picker, so the 30d default here is
        adjustable without editing this page. See
        grafana/provisioning/dashboards/json/battery_balance.json for the
        panels; a new one there is a Flux query and a panelId, not new JS
        here. Proxied through nginx at /grafana/, same-origin.
 
-       30d, not 90d: these panels read raw 5-second per-cell data, so
-       query time scales with the range (panel 4 measured 9.6s at 14d,
-       20.7s at 30d, 32.5s at 90d). At 90d several panels ran past
-       Grafana's dataproxy timeout and silently rendered nothing, which
-       is what 'slow and not updating' actually was. The dashboard's own
-       time picker is still available to go wider on demand. -->
+       The panels reduce the raw 5-second samples to coarser windows inside
+       InfluxDB before doing anything else, which is what keeps 30d quick. -->
   <iframe id="balFrame" class="chart" style="height:1300px"
     src="/grafana/d/battery-balance/battery-balance?orgId=1&kiosk&theme=dark&from=now-30d&to=now"
     loading="lazy"></iframe>
@@ -96,6 +92,7 @@ tr:last-child td{border-bottom:none}
   <div class="sub" style="margin-bottom:10px">
     Reference point from when this page was built -- compare Panel 1 and
     Panel 5 above against this to see whether things have moved.
+    cubix_3 and cubix_4 have no baseline.
   </div>
   <table>
     <thead><tr><th>Metric</th><th>cubix_1</th><th>cubix_2</th><th>lls_1</th></tr></thead>
