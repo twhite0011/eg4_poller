@@ -78,9 +78,16 @@ tr:last-child td{border-bottom:none}
        adjustable without editing this page. See
        grafana/provisioning/dashboards/json/battery_balance.json for the
        panels; a new one there is a Flux query and a panelId, not new JS
-       here. Proxied through nginx at /grafana/, same-origin. -->
+       here. Proxied through nginx at /grafana/, same-origin.
+
+       30d, not 90d: these panels read raw 5-second per-cell data, so
+       query time scales with the range (panel 4 measured 9.6s at 14d,
+       20.7s at 30d, 32.5s at 90d). At 90d several panels ran past
+       Grafana's dataproxy timeout and silently rendered nothing, which
+       is what 'slow and not updating' actually was. The dashboard's own
+       time picker is still available to go wider on demand. -->
   <iframe id="balFrame" class="chart" style="height:1300px"
-    src="/grafana/d/battery-balance/battery-balance?orgId=1&kiosk&theme=dark&from=now-90d&to=now"
+    src="/grafana/d/battery-balance/battery-balance?orgId=1&kiosk&theme=dark&from=now-30d&to=now"
     loading="lazy"></iframe>
 </div>
 

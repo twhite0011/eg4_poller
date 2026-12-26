@@ -3,7 +3,7 @@
   "title": "Battery Balance",
   "timezone": "browser",
   "editable": true,
-  "time": { "from": "now-90d", "to": "now" },
+  "time": { "from": "now-30d", "to": "now" },
   "refresh": "5m",
   "templating": {
     "list": [
@@ -129,13 +129,13 @@
       "id": 4,
       "type": "timeseries",
       "title": "Per-cell deviation from pack mean (10:00-14:00, $device)",
-      "description": "Each cell's voltage minus that poll's pack-wide mean, sampled during the 10:00-14:00 absorb window for the pack selected above. A graded spread across many lines (Cubix pattern) points to a capacity mismatch; a single line sitting apart from the rest (LL-S cell 15 pattern per the original notes) points to one weak cell. Watch whether the ranking ever changes, not just the spread.",
+      "description": "Each cell's voltage minus that poll's pack-wide mean, sampled during the 10:00-14:00 absorb window for the pack selected above. A graded spread across many lines (Cubix pattern) points to a capacity mismatch; a single line sitting apart from the rest (LL-S cell 15 pattern per the original notes) points to one weak cell. Watch whether the ranking ever changes, not just the spread. Query note: hourSelection runs BEFORE aggregateWindow so the aggregate and join only see 4 hours a day instead of 24, and the window is v.windowPeriod rather than a fixed 5m -- at the 90d range this dashboard used to open on, the old order produced ~45,000 rows in over two minutes, past Grafana's 30s dataproxy timeout, so the panel rendered nothing at all.",
       "gridPos": { "h": 9, "w": 24, "x": 0, "y": 15 },
       "datasource": { "type": "influxdb", "uid": "influxdb" },
       "targets": [
         {
           "refId": "A",
-          "query": "base = from(bucket: \"energy\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"battery_cells\" and r.device == \"${device}\")\n  |> filter(fn: (r) => r._field =~ /^cell_[0-9]{2}_mv$/)\n  |> aggregateWindow(every: 5m, fn: mean, createEmpty: false)\n  |> hourSelection(start: 10, stop: 14)\n\ncavg = base |> group(columns: [\"device\", \"_time\"]) |> mean() |> group(columns: [\"device\"])\n\njoin(tables: {c: base, a: cavg}, on: [\"_time\", \"device\"])\n  |> map(fn: (r) => ({ _time: r._time, cell: r._field, _value: r._value_c - r._value_a }))\n  |> group(columns: [\"cell\"])"
+          "query": "base = from(bucket: \"energy\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"battery_cells\" and r.device == \"${device}\")\n  |> filter(fn: (r) => r._field =~ /^cell_[0-9]{2}_mv$/)\n  |> hourSelection(start: 10, stop: 14)\n  |> aggregateWindow(every: v.windowPeriod, fn: mean, createEmpty: false)\n\ncavg = base |> group(columns: [\"device\", \"_time\"]) |> mean() |> group(columns: [\"device\"])\n\njoin(tables: {c: base, a: cavg}, on: [\"_time\", \"device\"])\n  |> map(fn: (r) => ({ _time: r._time, cell: r._field, _value: r._value_c - r._value_a }))\n  |> group(columns: [\"cell\"])"
         }
       ],
       "fieldConfig": {

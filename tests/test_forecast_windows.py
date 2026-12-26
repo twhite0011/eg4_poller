@@ -114,7 +114,7 @@ def model_at(monkeypatch, now):
 
     monkeypatch.setattr(forecast, "datetime", FrozenDatetime)
     hours = range(48)
-    raw = {"hourly": {
+    raw = {"latitude": 40.0, "longitude": -120.0, "hourly": {
         "time": [(datetime.combine(DAY, time(0)) + timedelta(hours=h)).strftime("%Y-%m-%dT%H:%M")
                  for h in hours],
         "global_tilted_irradiance": [100 + h for h in hours],

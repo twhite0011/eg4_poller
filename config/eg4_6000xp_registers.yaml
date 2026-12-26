@@ -228,11 +228,25 @@ holding:
   # you switch to grid at a higher remaining charge than the point where
   # discharge stops altogether). Enforced in code, not just documented here
   # -- see _SOC_ORDER_PAIRS in app/poller.py.
-  # ONE LCD page with two fields; Setting 10 (discharge type, register 120
-  # bit 4 -- a shared bitmask, not yet exposed here) picks which of these
-  # two actually gets enforced: Voltage uses set_grid_switch_cutoff_voltage,
-  # SOC uses set_grid_switch_cutoff_soc. Voltage confirmed by differential
+  # ONE LCD page with two fields. Setting 10 (discharge type) nominally
+  # picks which of the two gets enforced -- Voltage uses
+  # set_grid_switch_cutoff_voltage, SOC uses set_grid_switch_cutoff_soc.
+  # It IS exposed: discharge_control_raw, register 120 bits 4-5 (an earlier
+  # comment here said "not yet exposed", which was stale and actively
+  # misleading -- see discharge_control_map at the bottom of this file for
+  # 0=voltage / 1=soc / 2=both). Voltage threshold confirmed by differential
   # scan (50.0->50.5 V read back as raw 500->505, x0.1, at 169).
+  #
+  # BUT: with the BMS reporting over closed-loop comms, this inverter
+  # enforces the SOC threshold REGARDLESS of what Setting 10 says. Observed
+  # 2026-10-03 23:46 with discharge_control_raw = 0 (voltage): the inverter
+  # switched to grid the exact sample its own battery_soc crossed from 10
+  # to 9, i.e. at set_grid_switch_cutoff_soc = 10%, while battery_voltage
+  # was 49.4 V -- 3.8 V ABOVE the 45.6 V set_grid_switch_cutoff_voltage
+  # that Setting 10 said should govern. So on a closed-loop lithium setup
+  # the voltage figure is decoration and the SOC figure is the real
+  # protection; the selector appears to matter only open-loop / lead-acid.
+  # Change the SOC value, not the voltage value, to move the transfer point.
   - {addr: 169, key: set_grid_switch_cutoff_voltage, type: u16, scale: 0.1, unit: V, min: 44.0, max: 52.0, writable: true, setting: 12}
   - {addr: 105, key: set_grid_switch_cutoff_soc,     type: u16, scale: 1,   unit: pct, min: 5, max: 95, writable: true, setting: 12}
   - {addr: 160, key: set_ac_charge_start_soc,  type: u16, scale: 1, unit: pct, min: 5,  max: 95, writable: true, setting: 14}
