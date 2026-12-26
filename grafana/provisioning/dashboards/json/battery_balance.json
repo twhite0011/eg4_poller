@@ -11,11 +11,13 @@
         "name": "device",
         "type": "custom",
         "label": "Pack (Panel 4 only)",
-        "query": "cubix_1,cubix_2,lls_1",
+        "query": "cubix_1,cubix_2,cubix_3,cubix_4,lls_1",
         "current": { "text": "cubix_1", "value": "cubix_1" },
         "options": [
           { "text": "cubix_1", "value": "cubix_1", "selected": true },
           { "text": "cubix_2", "value": "cubix_2", "selected": false },
+          { "text": "cubix_3", "value": "cubix_3", "selected": false },
+          { "text": "cubix_4", "value": "cubix_4", "selected": false },
           { "text": "lls_1", "value": "lls_1", "selected": false }
         ]
       }
@@ -26,13 +28,13 @@
       "id": 1,
       "type": "timeseries",
       "title": "Delta @ 3.450V, midday charge",
-      "description": "Cell spread (max-min) sampled only while the pack's own average cell voltage sits at 3.445-3.455V -- so day-to-day comparisons are like-for-like, not confounded by charge current or where in the curve the pack happened to be. One point per pack per day (the day's worst reading in that window). Falling over weeks = balancer winning. Flat = capacity mismatch balancing can't fix.",
+      "description": "Cell spread (max-min) while the pack's own average cell voltage sits at 3.445-3.455V, between 10:00 and 14:00 Pacific -- so day-to-day comparisons are like-for-like, not confounded by where in the curve the pack happened to be. One point per pack per day (the worst minute in that window); a day the pack never reached 3.45V has no point. Falling over weeks = balancer winning. Flat = capacity mismatch balancing can't fix. Query note: samples are reduced to 1-minute windows FIRST because that step runs inside InfluxDB's storage engine and is what makes this fast. The UTC hourSelection is a cheap coarse cut covering both PST and PDT; the Pacific one is exact but slow on many rows, so it runs last.",
       "gridPos": { "h": 9, "w": 24, "x": 0, "y": 0 },
       "datasource": { "type": "influxdb", "uid": "influxdb" },
       "targets": [
         {
           "refId": "A",
-          "query": "from(bucket: \"energy\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"battery\")\n  |> filter(fn: (r) => r._field == \"cell_delta_mv\" or r._field == \"cell_avg_mv\")\n  |> hourSelection(start: 10, stop: 14)\n  |> pivot(rowKey: [\"_time\"], columnKey: [\"_field\"], valueColumn: \"_value\")\n  |> filter(fn: (r) => r.cell_avg_mv >= 3445.0 and r.cell_avg_mv <= 3455.0)\n  |> map(fn: (r) => ({ _time: r._time, device: r.device, _value: r.cell_delta_mv }))\n  |> group(columns: [\"device\"])\n  |> aggregateWindow(every: 1d, fn: max, createEmpty: false)\n  |> keep(columns: [\"_time\", \"_value\", \"device\"])"
+          "query": "import \"date\"\nimport \"timezone\"\noption location = timezone.location(name: \"America/Los_Angeles\")\nfrom(bucket: \"energy\")\n  |> range(start: date.truncate(t: v.timeRangeStart, unit: 1d), stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"battery\")\n  |> filter(fn: (r) => r._field == \"cell_delta_mv\" or r._field == \"cell_avg_mv\")\n  |> aggregateWindow(every: 1m, fn: max, createEmpty: false, timeSrc: \"_start\", location: timezone.utc)\n  |> hourSelection(start: 17, stop: 21, location: timezone.utc)\n  |> pivot(rowKey: [\"_time\"], columnKey: [\"_field\"], valueColumn: \"_value\")\n  |> filter(fn: (r) => r.cell_avg_mv >= 3445.0 and r.cell_avg_mv <= 3455.0)\n  |> hourSelection(start: 10, stop: 13)\n  |> map(fn: (r) => ({ _time: r._time, device: r.device, _value: r.cell_delta_mv }))\n  |> group(columns: [\"device\"])\n  |> aggregateWindow(every: 1d, fn: max, createEmpty: false, timeSrc: \"_start\")\n  |> keep(columns: [\"_time\", \"_value\", \"device\"])"
         }
       ],
       "fieldConfig": {
@@ -61,14 +63,14 @@
     {
       "id": 2,
       "type": "stat",
-      "title": "OVP headroom (daily min)",
-      "description": "3650mV - today's peak cell, per pack. 3650mV is a standard LiFePO4 cell overvoltage-protection assumption, NOT a value read from either BMS -- neither exposes its real configured threshold. Treat as a reasonable default, not ground truth; adjust the 3650 constant in this panel's query if you find the real number.",
+      "title": "OVP headroom (lowest in range)",
+      "description": "3650mV minus the highest cell reading in the selected time range, per pack. Zero or below means a cell reached the overvoltage limit. cubix_4's BMS stopped charging with cell_overvoltage at 3652mV on 2026-12-19, which fits 3650mV for the Cubix packs; for lls_1 it is still an assumption, because neither BMS exposes its configured threshold.",
       "gridPos": { "h": 6, "w": 8, "x": 0, "y": 9 },
       "datasource": { "type": "influxdb", "uid": "influxdb" },
       "targets": [
         {
           "refId": "A",
-          "query": "from(bucket: \"energy\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"battery\" and r._field == \"cell_max_mv\")\n  |> map(fn: (r) => ({ r with _value: 3650.0 - float(v: r._value) }))\n  |> group(columns: [\"device\"])\n  |> aggregateWindow(every: 1d, fn: min, createEmpty: false)\n  |> last()\n  |> keep(columns: [\"_time\", \"_value\", \"device\"])"
+          "query": "from(bucket: \"energy\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"battery\" and r._field == \"cell_max_mv\")\n  |> aggregateWindow(every: 1h, fn: max, createEmpty: false)\n  |> group(columns: [\"device\"])\n  |> max()\n  |> map(fn: (r) => ({ _time: r._time, device: r.device, _value: 3650.0 - float(v: r._value) }))"
         }
       ],
       "fieldConfig": {
@@ -103,7 +105,7 @@
       "targets": [
         {
           "refId": "A",
-          "query": "from(bucket: \"energy\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"battery\" and r._field == \"cell_avg_mv\")\n  |> filter(fn: (r) => r._value > 3400.0)\n  |> aggregateWindow(every: 1d, fn: count, createEmpty: true)\n  |> map(fn: (r) => ({ r with _value: float(v: r._value) * 5.0 / 60.0 }))\n  |> group(columns: [\"device\"])\n  |> keep(columns: [\"_time\", \"_value\", \"device\"])"
+          "query": "import \"date\"\nimport \"timezone\"\noption location = timezone.location(name: \"America/Los_Angeles\")\nfrom(bucket: \"energy\")\n  |> range(start: date.truncate(t: v.timeRangeStart, unit: 1d), stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"battery\" and r._field == \"cell_avg_mv\")\n  |> filter(fn: (r) => r._value > 3400.0)\n  |> aggregateWindow(every: 1h, fn: count, createEmpty: false, timeSrc: \"_start\", location: timezone.utc)\n  |> aggregateWindow(every: 1d, fn: sum, createEmpty: false, timeSrc: \"_start\")\n  |> map(fn: (r) => ({ r with _value: float(v: r._value) * 5.0 / 60.0 }))\n  |> group(columns: [\"device\"])\n  |> keep(columns: [\"_time\", \"_value\", \"device\"])"
         }
       ],
       "fieldConfig": {
@@ -128,14 +130,14 @@
     {
       "id": 4,
       "type": "timeseries",
-      "title": "Per-cell deviation from pack mean (10:00-14:00, $device)",
-      "description": "Each cell's voltage minus that poll's pack-wide mean, sampled during the 10:00-14:00 absorb window for the pack selected above. A graded spread across many lines (Cubix pattern) points to a capacity mismatch; a single line sitting apart from the rest (LL-S cell 15 pattern per the original notes) points to one weak cell. Watch whether the ranking ever changes, not just the spread. Query note: hourSelection runs BEFORE aggregateWindow so the aggregate and join only see 4 hours a day instead of 24, and the window is v.windowPeriod rather than a fixed 5m -- at the 90d range this dashboard used to open on, the old order produced ~45,000 rows in over two minutes, past Grafana's 30s dataproxy timeout, so the panel rendered nothing at all.",
+      "title": "Per-cell deviation from pack mean (10:00-14:00 Pacific, $device)",
+      "description": "Each cell's voltage minus the pack-wide mean, in 30-minute averages between 10:00 and 14:00 Pacific, for the pack selected above. A graded spread across many lines points to a capacity mismatch; a single line sitting apart from the rest points to one weak cell. Watch whether the ranking ever changes, not just the spread. Brief spikes at the very top of charge are averaged down here; Panel 5 shows those.",
       "gridPos": { "h": 9, "w": 24, "x": 0, "y": 15 },
       "datasource": { "type": "influxdb", "uid": "influxdb" },
       "targets": [
         {
           "refId": "A",
-          "query": "base = from(bucket: \"energy\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"battery_cells\" and r.device == \"${device}\")\n  |> filter(fn: (r) => r._field =~ /^cell_[0-9]{2}_mv$/)\n  |> hourSelection(start: 10, stop: 14)\n  |> aggregateWindow(every: v.windowPeriod, fn: mean, createEmpty: false)\n\ncavg = base |> group(columns: [\"device\", \"_time\"]) |> mean() |> group(columns: [\"device\"])\n\njoin(tables: {c: base, a: cavg}, on: [\"_time\", \"device\"])\n  |> map(fn: (r) => ({ _time: r._time, cell: r._field, _value: r._value_c - r._value_a }))\n  |> group(columns: [\"cell\"])"
+          "query": "import \"timezone\"\noption location = timezone.location(name: \"America/Los_Angeles\")\nbase = from(bucket: \"energy\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"battery_cells\" and r.device == \"${device}\")\n  |> filter(fn: (r) => r._field =~ /^cell_[0-9]{2}_mv$/)\n  |> aggregateWindow(every: 30m, fn: mean, createEmpty: false, timeSrc: \"_start\", location: timezone.utc)\n  |> hourSelection(start: 17, stop: 21, location: timezone.utc)\n  |> hourSelection(start: 10, stop: 13)\n\ncavg = base |> group(columns: [\"device\", \"_time\"]) |> mean() |> group(columns: [\"device\"])\n\njoin(tables: {c: base, a: cavg}, on: [\"_time\", \"device\"])\n  |> map(fn: (r) => ({ _time: r._time, cell: r._field, _value: r._value_c - r._value_a }))\n  |> group(columns: [\"cell\"])"
         }
       ],
       "fieldConfig": {
@@ -155,14 +157,14 @@
     {
       "id": 5,
       "type": "table",
-      "title": "Rank stability -- highest/lowest cell per day",
-      "description": "Which cell index is highest and lowest, per pack per day (mode over the 10:00-14:00 window). If the ranking stops matching the baseline (cubix_1 high=09/low=06, cubix_2 high=11/low=08, lls_1 low=15 as of 2026-08-27), either the balancer made real progress or a different cell started degrading -- worth knowing either way.",
+      "title": "Highest and lowest cell per day (10:00-14:00 Pacific)",
+      "description": "Per pack per day: which cell reached the highest and lowest peak voltage between 10:00 and 14:00 Pacific, and how far apart those peaks were. Only read the ranking on days high_mv is well above 3400 -- on days the pack never charged fully, all cells sit within a few mV and the order is noise.",
       "gridPos": { "h": 8, "w": 24, "x": 0, "y": 24 },
       "datasource": { "type": "influxdb", "uid": "influxdb" },
       "targets": [
         {
           "refId": "A",
-          "query": "from(bucket: \"energy\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"battery\")\n  |> filter(fn: (r) => r._field == \"cell_max_index\" or r._field == \"cell_min_index\")\n  |> hourSelection(start: 10, stop: 14)\n  |> group(columns: [\"device\", \"_field\"])\n  |> aggregateWindow(every: 1d, fn: mode, createEmpty: false)\n  |> pivot(rowKey: [\"_time\"], columnKey: [\"device\", \"_field\"], valueColumn: \"_value\")\n  |> keep(columns: [\"_time\", \"cubix_1_cell_max_index\", \"cubix_1_cell_min_index\", \"cubix_2_cell_max_index\", \"cubix_2_cell_min_index\", \"lls_1_cell_max_index\", \"lls_1_cell_min_index\"])\n  |> sort(columns: [\"_time\"], desc: true)"
+          "query": "import \"strings\"\nimport \"date\"\nimport \"timezone\"\noption location = timezone.location(name: \"America/Los_Angeles\")\nfrom(bucket: \"energy\")\n  |> range(start: date.truncate(t: v.timeRangeStart, unit: 1d), stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"battery_cells\")\n  |> filter(fn: (r) => r._field =~ /^cell_[0-9]{2}_mv$/)\n  |> aggregateWindow(every: 1h, fn: max, createEmpty: false, timeSrc: \"_start\", location: timezone.utc)\n  |> hourSelection(start: 17, stop: 21, location: timezone.utc)\n  |> hourSelection(start: 10, stop: 13)\n  |> aggregateWindow(every: 1d, fn: max, createEmpty: false, timeSrc: \"_start\")\n  |> group(columns: [\"_time\", \"device\"])\n  |> reduce(\n      identity: {hi: \"\", hv: 0, lo: \"\", lv: 99999},\n      fn: (r, accumulator) => ({\n        hi: if r._value > accumulator.hv then r._field else accumulator.hi,\n        hv: if r._value > accumulator.hv then r._value else accumulator.hv,\n        lo: if r._value < accumulator.lv then r._field else accumulator.lo,\n        lv: if r._value < accumulator.lv then r._value else accumulator.lv\n      }))\n  |> map(fn: (r) => ({\n      _time: r._time,\n      pack: r.device,\n      high_cell: strings.substring(v: r.hi, start: 5, end: 7),\n      low_cell: strings.substring(v: r.lo, start: 5, end: 7),\n      high_mv: r.hv,\n      low_mv: r.lv,\n      spread_mv: r.hv - r.lv\n    }))\n  |> group()\n  |> sort(columns: [\"_time\"], desc: true)"
         }
       ],
       "fieldConfig": { "defaults": { "unit": "none" } },
