@@ -218,11 +218,26 @@ footer{margin-top:14px;font-family:var(--mono);font-size:10.5px;color:var(--dim)
       <div class="bar-track"><div class="bar-fill" id="pvBar" style="width:0%"></div></div>
       <span class="bar-num" id="pvRem" style="color:var(--muted)">— kWh left</span>
     </div>
-    <svg id="fc" class="chart" viewBox="0 0 720 260" preserveAspectRatio="none"></svg>
+    <!-- Was a hand-drawn SVG of today only. Grafana instead, for the two
+         things the SVG could not do: yesterday's curve for comparison, and
+         a hover readout of every series at a given hour. Opens on
+         "Today" (now/d to now/d, the whole calendar day including the
+         hours still ahead, so the forecast for the rest of the day sits
+         beside what has already arrived) with a 1-minute refresh; the
+         picker widens it to yesterday or further when wanted.
+
+         Full dashboard embed with a bare &kiosk, same as the energy
+         overview tile below: kiosk hides the nav chrome but keeps the
+         time-range picker and refresh control, so the window can be
+         widened or narrowed here. That picker row costs height, which is
+         what made an earlier version of this tile scroll -- the panel was
+         h 11 inside a 340px frame. It is h 10 now in a 470px frame, the
+         same pairing the overview tile uses without scrolling; change the
+         two together. See grafana/provisioning/dashboards/json/pv_forecast.json. -->
+    <iframe id="fcFrame" class="chart" style="border:0;width:100%;height:470px;display:block"
+      src="/grafana/d/pv-forecast/pv-forecast?orgId=1&kiosk&theme=dark&from=now%2Fd&to=now%2Fd&refresh=1m"
+      loading="lazy" title="PV forecast versus actual"></iframe>
     <div class="legend2">
-      <div><i style="background:var(--pv)"></i>Actual</div>
-      <div><i style="background:var(--pv);opacity:.55;height:0;border-top:2px dashed var(--pv)"></i>Forecast</div>
-      <div><i style="background:var(--cloud)"></i>Cloud cover</div>
       <div style="margin-left:auto" id="fcNote"></div>
     </div>
   </div>
@@ -344,11 +359,9 @@ let ohBuf = [], lastMsg = 0;
 
 /* History, from InfluxDB. Refreshed on a timer, not per message. */
 const H = {
-  pvHours: {},        // hour -> mean watts, today
   pvDayKwh: 0,        // sum of pv_energy_wh_delta since local midnight
   pvPeak: 0,          // max pv_total_w_corrected today
   battInKwh: 0, battOutKwh: 0,
-  fcHours: [],        // [{h, w, cloud}] today's forecast, from Influx
   ok: false, err: "",
 };
 
@@ -399,12 +412,6 @@ midnight = date.truncate(t: now(), unit: 1d)
 `;
   Q = {
   // Hourly mean PV for today. This is the actual curve behind the forecast.
-  pvHours: `${TZ}
-from(bucket:"${CFG.influx.bucket}")
-  |> range(start: midnight)
-  |> filter(fn:(r)=> r._measurement=="inverter" and r._field=="pv_total_w_corrected")
-  |> aggregateWindow(every:1h, fn:mean, createEmpty:false, timeSrc:"_start")
-  |> keep(columns:["_time","_value"])`,
 
   // Today's energy, summed from the DELTA fields. The running kWh counters in
   // Node-RED live in flow context and reset on restart; the deltas are
@@ -429,12 +436,6 @@ union(tables:[pv, bat, pk]) |> keep(columns:["_field","_value"])`,
   // Today's forecast curve, INCLUDING future hours. Written by
   // 05_forecast_model as one point per hour at that hour's own timestamp, so
   // the chart no longer depends on a retained MQTT payload being present.
-  forecast: `${TZ}
-from(bucket:"${CFG.influx.bucket}")
-  |> range(start: midnight, stop: date.add(d: 1d, to: midnight))
-  |> filter(fn:(r)=> r._measurement=="forecast_hourly" and
-       (r._field=="w" or r._field=="cloud"))
-  |> keep(columns:["_time","_field","_value"])`,
   };
 }
 
@@ -468,14 +469,12 @@ function parseCsv(text){
 
 async function loadHistory(){
   try {
-    const [hrs, tot, fc] = await Promise.all([
-      flux(Q.pvHours), flux(Q.totals), flux(Q.forecast)]);
-
-    H.pvHours = {};
-    for (const r of hrs){
-      if (!r._time || r._value === "") continue;
-      H.pvHours[new Date(r._time).getHours()] = parseFloat(r._value);
-    }
+    // Only the day totals now. The hourly PV and hourly forecast series
+    // existed solely to draw the forecast SVG; that chart is a Grafana
+    // panel since, and Grafana runs its own queries -- fetching them here
+    // too would be two Influx round trips per refresh for data nothing on
+    // this page reads.
+    const [tot] = await Promise.all([flux(Q.totals)]);
 
     for (const r of tot){
       const v = parseFloat(r._value);
@@ -485,14 +484,6 @@ async function loadHistory(){
       else if (r._field === "energy_in_wh_delta")  H.battInKwh  = v/1000;
       else if (r._field === "energy_out_wh_delta") H.battOutKwh = v/1000;
     }
-
-    const fh = {};
-    for (const r of fc){
-      if (!r._time || r._value === "") continue;
-      const hh = new Date(r._time).getHours();
-      (fh[hh] = fh[hh] || {h:hh})[r._field] = parseFloat(r._value);
-    }
-    H.fcHours = Object.values(fh).sort((a,b)=>a.h-b.h);
 
     H.ok = true; H.err = "";
   } catch(e){
@@ -505,99 +496,20 @@ async function loadHistory(){
 /* =========================================================================
    Forecast chart
    ========================================================================= */
+// The curve itself is now a Grafana panel (see the iframe above), so this
+// only keeps the live headline numbers around it -- generated-so-far,
+// forecast remaining, and tomorrow's total. Those come from the retained
+// MQTT payload and the Influx day total, neither of which the embed shows.
 function drawForecast(){
   const f = S.forecast;
-  const svg = $("fc");
-  const today = new Date().toISOString().slice(0,10);
-
-  // Forecast curve: prefer Influx, which holds one point per hour including
-  // future hours and survives a broker restart. The retained MQTT payload is
-  // the fallback and still supplies the live remaining/tomorrow figures.
-  const day = H.fcHours.length
-    ? H.fcHours.map(p => ({ t:`${today}T${String(p.h).padStart(2,"0")}:00`,
-                            w:p.w ?? 0, cloud:p.cloud ?? null }))
-    : ((f && f.series) ? f.series.filter(p => p.t.slice(0,10) === today) : []);
-
   const gen = H.pvDayKwh;
   const rem = f ? (f.forecast_remaining_kwh ?? 0) : 0;
-  $("pvGen").textContent = gen.toFixed(2)+" kWh generated";
-  $("pvRem").textContent = f ? rem.toFixed(2)+" kWh forecast left" : "awaiting forecast";
-  $("pvBar").style.width = clamp((gen+rem) ? gen/(gen+rem)*100 : 0,0,100)+"%";
+  $("pvGen").textContent = gen.toFixed(2) + " kWh generated";
+  $("pvRem").textContent = f ? rem.toFixed(2) + " kWh forecast left" : "awaiting forecast";
+  $("pvBar").style.width = clamp((gen + rem) ? gen / (gen + rem) * 100 : 0, 0, 100) + "%";
   $("fcNote").textContent = !H.ok ? `history unavailable — ${H.err}`
     : f ? `tomorrow ${(f.forecast_tomorrow_kwh ?? 0).toFixed(1)} kWh`
-        : (H.fcHours.length ? "forecast from influx" : "no forecast yet");
-
-  const haveActual = Object.keys(H.pvHours).length > 0;
-  if (!day.length && !haveActual){ svg.innerHTML = ""; return; }
-
-  // NB: not `H` -- that is the global history object, and shadowing it here
-  // puts every earlier H.* reference in this function into the temporal dead
-  // zone, which throws and takes render() down with it.
-  const W=720,CH=260,L=42,R=34,T=12,B=26;
-  const iw=W-L-R, ih=CH-T-B;
-  // Fixed to the configured system ceiling, not Math.max()'d against the
-  // actual/forecast data -- a single bad Modbus sample (a torn/corrupted
-  // register read, e.g. pv1_power briefly reporting 4760W on an 800W array
-  // for one 5s tick before immediately reading normal again) would otherwise
-  // balloon the whole axis to fit one glitch. scale.pv is the real ceiling,
-  // set on the Config page; 1.12 leaves headroom for the correction curve's
-  // slight overshoot near full output, not for outliers.
-  const maxW = CFG.scale.pv * 1.12;
-  // Fall back to a fixed daylight window when there is no forecast to span.
-  const ahAll = Object.keys(H.pvHours).map(Number);
-  const h0 = day.length ? +day[0].t.slice(11,13)
-                        : (ahAll.length ? Math.min(...ahAll) : 5);
-  const h1 = day.length ? +day[day.length-1].t.slice(11,13)
-                        : (ahAll.length ? Math.max(...ahAll) : 20);
-  const x = h => L + ((h-h0)/(h1-h0||1))*iw;
-  const y = w => T + ih - (w/maxW)*ih;
-  const yc = c => T + ih - (c/100)*ih;
-
-  let g = "";
-  // gridlines
-  for (let i=0;i<=4;i++){
-    const yy = T + ih*i/4, v = Math.round(maxW*(1-i/4));
-    g += `<line class="gridline" x1="${L}" y1="${yy}" x2="${W-R}" y2="${yy}"/>`;
-    g += `<text class="axis" x="${L-6}" y="${yy+3}" text-anchor="end">${v>=1000?(v/1000).toFixed(1)+"k":v}</text>`;
-    g += `<text class="axis" x="${W-R+6}" y="${yy+3}">${100-i*25}</text>`;
-  }
-  for (let hh=h0; hh<=h1; hh+=3){
-    g += `<text class="axis" x="${x(hh)}" y="${CH-8}" text-anchor="middle">${hh}:00</text>`;
-  }
-
-  // cloud cover — a filled band, deliberately behind everything else
-  const cl = day.filter(p=>p.cloud!=null);
-  if (cl.length){
-    const pts = cl.map(p=>`${x(+p.t.slice(11,13))},${yc(p.cloud)}`).join(" ");
-    g += `<polyline points="${pts}" fill="none" stroke="var(--cloud)" stroke-width="1.5" opacity=".75"/>`;
-  }
-
-  // forecast — dashed
-  if (day.length){
-    const fp = day.map(p=>`${x(+p.t.slice(11,13))},${y(p.w)}`).join(" ");
-    g += `<polyline points="${fp}" fill="none" stroke="var(--pv)" stroke-width="2"
-            stroke-dasharray="5 4" opacity=".65"/>`;
-  }
-
-  // actual — solid, filled. From InfluxDB, so it covers the whole day
-  // regardless of when this page was opened.
-  const ah = Object.keys(H.pvHours).map(Number).sort((a,b)=>a-b);
-  if (ah.length){
-    const ap = ah.map(hh=>`${x(hh)},${y(H.pvHours[hh])}`);
-    g += `<polygon points="${x(ah[0])},${T+ih} ${ap.join(" ")} ${x(ah[ah.length-1])},${T+ih}"
-            fill="var(--pv)" opacity=".16"/>`;
-    g += `<polyline points="${ap.join(" ")}" fill="none" stroke="var(--pv)" stroke-width="2.25"/>`;
-  }
-
-  // now marker
-  const nowH = new Date().getHours() + new Date().getMinutes()/60;
-  if (nowH>=h0 && nowH<=h1){
-    g += `<line x1="${x(nowH)}" y1="${T}" x2="${x(nowH)}" y2="${T+ih}"
-            stroke="var(--warn)" stroke-width="1" stroke-dasharray="2 3" opacity=".8"/>`;
-  }
-  svg.innerHTML = g;
-
-  // headline bar
+        : "no forecast yet";
 }
 
 /* =========================================================================
@@ -705,6 +617,38 @@ function render(){
   renderPacks(); renderDiag(); renderFooter(); drawForecast();
 }
 
+// Our own amp-hour count (app/derive.py's coulomb_count) shown next to the
+// pack's own figure, because on the Cubix packs those two disagree and the
+// disagreement is the point: their SOC comes through a voltage->capacity
+// table that left the factory broken, so their reported Ah sticks (measured
+// frozen at 15.49 Ah for 217 minutes while real cell voltage swung 83 mV).
+// Ours counts amp-hours off the shunt instead and re-anchors every full
+// charge. Nothing acts on it yet -- the charge planner still reads the BMS
+// value -- so this row is here to be watched over a few cycles first.
+function countedRow(d){
+  const ours = d.coulomb_remaining_ah, bms = d.remaining_ah;
+  if (d.coulomb_valid !== true){
+    // Deliberately not a number. The counter refuses to report one before
+    // its first anchor or after a sample gap, since current that flowed
+    // while nobody was counting is unknown -- showing a figure anyway
+    // would be the exact silent-wrongness this whole thing exists to fix.
+    return `<div class="row"><span class="k">Counted</span><span class="v" style="color:var(--muted)"
+      title="Waiting for a full charge to anchor against. Set after any poller restart or gap in sampling.">—
+      <span style="font-size:10px">awaiting full charge</span></span></div>`;
+  }
+  const diff = (typeof ours==="number" && typeof bms==="number") ? ours-bms : null;
+  const age  = d.coulomb_anchor_age_h;
+  // Flag drift once it is big enough to matter to a charge plan, and
+  // separately once the anchor is old enough that drift is plausible.
+  const stale = typeof age==="number" && age > 36;
+  const far   = diff!==null && Math.abs(diff) >= 5;
+  const tint  = (stale||far) ? "var(--warn)" : "";
+  return `<div class="row"><span class="k">Counted</span><span class="v"${tint?` style="color:${tint}"`:""}>
+    ${ours.toFixed(1)} Ah${diff!==null?` <span style="font-size:10px">(${diff>=0?"+":""}${diff.toFixed(1)} vs BMS)</span>`:""}
+    <span class="prov derived" title="Integrated from the BMS shunt current, re-anchored at each full charge${
+      typeof age==="number"?` — last anchored ${age.toFixed(1)} h ago`:""}"></span></span></div>`;
+}
+
 function packCard(id,d){
   const soc = d.soc ?? 0;
   const cells = [];
@@ -734,9 +678,11 @@ function packCard(id,d){
     <h2>${id.replace(/_/g," ")}</h2>
     <div class="model">${MODELS[id]||""}</div>
     <div class="row" style="padding:0 0 6px"><span class="k">State of charge</span>
-      <span class="v">${soc.toFixed(0)}%<span class="prov measured" title="BMS coulomb count"></span></span></div>
+      <span class="v">${soc.toFixed(0)}%<span class="prov derived" title="The pack's own SOC. On the Cubix packs this comes from a factory-broken voltage-to-capacity table and sticks — compare the Counted row below."></span></span></div>
     <div class="soc-track"><div class="soc-fill" style="width:${clamp(soc,0,100)}%"></div></div>
     <div style="height:8px"></div>
+    <div class="row"><span class="k">Remaining</span><span class="v">${d.remaining_ah!=null?d.remaining_ah.toFixed(1)+" Ah":"—"}<span class="prov derived" title="The pack's own figure, from its internal capacity table"></span></span></div>
+    ${countedRow(d)}
     <div class="row"><span class="k">Power</span><span class="v">${fmtW(d.power_w)} W</span></div>
     <div class="row"><span class="k">Current</span><span class="v">${(d.current??0).toFixed(2)} A<span class="prov measured" title="BMS shunt — ground truth"></span></span></div>
     <div class="row"><span class="k">Voltage</span><span class="v">${(d.voltage??0).toFixed(2)} V</span></div>

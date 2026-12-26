@@ -1,4 +1,5 @@
-"""The charge planner only plans on a complete, recent battery total.
+"""The charge planner never plans on old battery readings, and says when it
+plans on part of the bank.
 
 Needs no hardware, broker or database:
 
@@ -94,11 +95,12 @@ class Rig:
 
 
 @two_and_three
-def test_complete_total_is_planned_and_written(monkeypatch, n_packs):
+def test_complete_total_is_planned_and_written(monkeypatch, caplog, n_packs):
     rig = Rig(n_packs)
     rig.tick(time.time() - 1)
     assert rig.plan(monkeypatch, write=True) == (True, True, (50.0 * n_packs, 100.0 * n_packs))
     assert [k for k, _ in rig.writes] == [KEY]
+    assert "batteries" not in caplog.text
 
 
 @two_and_three
@@ -118,30 +120,20 @@ def test_planner_between_two_packs_of_one_tick(monkeypatch, n_packs):
     assert rig.plan(monkeypatch)[2] == (50.0 * n_packs, 100.0 * n_packs)
 
 
-@two_and_three
-def test_pack_silent_since_startup_stops_the_plan(monkeypatch, caplog, n_packs):
-    rig = Rig(n_packs)
-    rig.tick(time.time() - 1, rig.packs[:-1])
-    assert rig.plan(monkeypatch, write=True) == (False, False, None)
-    assert rig.writes == []
-    if n_packs == 3:   # two packs leave a single one, which bank_join itself refuses
-        assert "2 of 3 packs" in caplog.text and "pack_3 never" in caplog.text
-
-
-@two_and_three
-def test_pack_that_went_offline_stops_the_plan(monkeypatch, caplog, n_packs):
-    rig = Rig(n_packs)
+def test_one_pack_offline_plans_on_the_rest_and_says_so(monkeypatch, caplog):
+    rig = Rig(3)
     now = time.time()
     rig.tick(now - 600)
     rig.tick(now - 1, rig.packs[:-1])
-    assert rig.plan(monkeypatch, write=True) == (False, False, None)
-    assert rig.writes == []
-    if n_packs == 3:
-        assert "2 of 3 packs" in caplog.text
-        # ...while the dashboard still gets the packs that do answer.
-        assert rig.mqtt.on("energy/derived/bank")[-1]["pack_count"] == 2
-    rig.tick(time.time())
+    assert rig.plan(monkeypatch, write=True) == (True, True, (100.0, 200.0))
+    assert "planning on 2 of 3 batteries" in caplog.text
+
+
+def test_pack_silent_since_startup_is_reported_too(monkeypatch, caplog):
+    rig = Rig(3)
+    rig.tick(time.time() - 1, rig.packs[:-1])
     assert rig.plan(monkeypatch, write=True)[1] is True
+    assert "planning on 2 of 3 batteries" in caplog.text
 
 
 @two_and_three
@@ -151,7 +143,9 @@ def test_every_pack_silent_is_stale_not_current(monkeypatch, caplog, n_packs):
     rig.tick(time.time(), [])   # nobody answered; bank_join repeats the old readings
     assert rig.plan(monkeypatch, write=True) == (False, False, None)
     assert rig.writes == []
-    assert "s old, limit 30s" in caplog.text
+    assert "no battery has answered for" in caplog.text
+    rig.tick(time.time())
+    assert rig.plan(monkeypatch, write=True)[1] is True
 
 
 def test_slow_poll_interval_is_not_mistaken_for_stale(monkeypatch):
